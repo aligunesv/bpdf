@@ -1,0 +1,789 @@
+namespace bpdf.markdown
+
+/// A single horizontally positioned cell within a reconstructed text line.
+pub struct CellSpan {
+    pub x: f64
+    pub end_x: f64
+    pub text: str
+}
+
+/// A single visual line reconstructed from positioned PDF text spans.
+pub struct TextLine {
+    pub y: f64
+    pub font_size: f64
+    pub is_bold: bool
+    pub x: f64
+    pub text: str
+    pub cells: Vec<CellSpan>
+}
+
+/// A structured document block produced by layout heuristics.
+pub enum DocBlock {
+    Heading { level: u8, text: str }
+    Paragraph { text: str }
+    ListItem { ordered: bool, marker: str, text: str }
+    Table { headers: Vec<str>, rows: Vec<Vec<str>> }
+}
+
+/// Structured content for one converted PDF page.
+pub struct DocPage {
+    pub page_num: u64
+    pub blocks: Vec<DocBlock>
+}
+
+/// Structured representation of an entire converted PDF document.
+pub struct Document {
+    pub title: Option<str>
+    pub total_pages: u64
+    pub body_font_size: f64
+    pub pages: Vec<DocPage>
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn min_f64(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+priv fn max_f64(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
+priv fn collapse_spaces(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.len() == 0 { return "" }
+    let out = ""
+    let prev_ws = false
+    for c in trimmed.chars() {
+        let is_sp = c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x00A0
+        if is_sp {
+            if !prev_ws {
+                out.push(" ")
+                prev_ws = true
+            }
+        } else {
+            std.text.push_scalar(mut out, c)
+            prev_ws = false
+        }
+    }
+    out
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if c != ' ' && c != '\t' && c != '\n' && c != '\r' {
+            n += 1
+        }
+    }
+    n
+}
+
+// ============================================================================
+// Body font size detection
+// ============================================================================
+
+priv fn detect_body_font_size(pages: [bpdf.text.PageSpans]) -> f64 {
+    // Weighted histogram bucketed to 0.5pt increments (`round(size * 2)`)
+    let hist: Map<u64, u64> = Map.new()
+    for p in pages {
+        for sp in p.spans {
+            let clean = sp.text.trim()
+            let weight = char_count(clean)
+            if weight == 0 || sp.font_size < 1.0 { continue }
+            let bucket = (sp.font_size * 2.0 + 0.5).to_u64()
+            let prev = hist.lookup(bucket) ?? 0
+            hist.insert(bucket, prev + weight)
+        }
+    }
+    let best_bucket: u64 = 24 // 12.0pt fallback
+    let best_weight: u64 = 0
+    hist.for_each { k, v =>
+        if v > best_weight || (v == best_weight && k < best_bucket) {
+            best_weight = v
+            best_bucket = k
+        }
+    }
+    if best_weight == 0 {
+        12.0
+    } else {
+        best_bucket.to_f64() / 2.0
+    }
+}
+
+// ============================================================================
+// Line grouping & cell splitting
+// ============================================================================
+
+priv fn build_lines(spans: [bpdf.text.TextSpan], body_size: f64) -> Vec<TextLine> {
+    // Filter non-empty spans into an owned sortable vec
+    let sorted: Vec<bpdf.text.TextSpan> = []
+    for sp in spans {
+        if sp.text.len() > 0 && sp.text.trim().len() > 0 {
+            sorted.push(bpdf.text.TextSpan {
+                x: sp.x,
+                y: sp.y,
+                end_x: sp.end_x,
+                font_size: if sp.font_size > 0.5 { sp.font_size } else { body_size },
+                is_bold: sp.is_bold,
+                text: sp.text.clone(),
+            })
+        }
+    }
+    if sorted.len() == 0 { return [] }
+
+    // Sort top-to-bottom (descending Y), then left-to-right (ascending X)
+    sorted.sort_by { a, b =>
+        let y_tol = max_f64(1.5, 0.35 * min_f64(a.font_size, b.font_size))
+        let dy = a.y - b.y
+        if abs_f64(dy) <= y_tol {
+            if a.x < b.x {
+                .Less
+            } else if a.x > b.x {
+                .Greater
+            } else {
+                .Equal
+            }
+        } else if a.y > b.y {
+            .Less
+        } else {
+            .Greater
+        }
+    }
+
+    // Group into visual lines
+    let raw_groups: Vec<Vec<bpdf.text.TextSpan>> = []
+    let cur_group: Vec<bpdf.text.TextSpan> = []
+    let cur_y: f64 = 0.0
+    let cur_size: f64 = 12.0
+    for sp in sorted {
+        if cur_group.len() == 0 {
+            cur_y = sp.y
+            cur_size = sp.font_size
+            cur_group.push(sp.clone())
+        } else {
+            let y_tol = max_f64(1.5, 0.4 * min_f64(cur_size, sp.font_size))
+            if abs_f64(sp.y - cur_y) <= y_tol {
+                cur_group.push(sp.clone())
+            } else {
+                raw_groups.push(move cur_group)
+                cur_group = []
+                cur_y = sp.y
+                cur_size = sp.font_size
+                cur_group.push(sp.clone())
+            }
+        }
+    }
+    if cur_group.len() > 0 {
+        raw_groups.push(move cur_group)
+    }
+
+    let lines: Vec<TextLine> = []
+    for grp in raw_groups {
+        // Re-sort strictly by ascending X within line
+        let row: Vec<bpdf.text.TextSpan> = []
+        for s in grp {
+            row.push(bpdf.text.TextSpan {
+                x: s.x,
+                y: s.y,
+                end_x: s.end_x,
+                font_size: s.font_size,
+                is_bold: s.is_bold,
+                text: s.text.clone(),
+            })
+        }
+        row.sort_by { a, b =>
+            if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+        }
+        // Compute dominant (character-weighted) font size and boldness
+        let total_chars: u64 = 0
+        let bold_chars: u64 = 0
+        let dom_size: f64 = row[0].font_size
+        let max_w: u64 = 0
+        let size_weights: Map<u64, u64> = Map.new()
+        for sp in row {
+            let w = char_count(sp.text)
+            total_chars += w
+            if sp.is_bold { bold_chars += w }
+            let bk = (sp.font_size * 2.0 + 0.5).to_u64()
+            let nw = (size_weights.lookup(bk) ?? 0) + w
+            size_weights.insert(bk, nw)
+            if nw > max_w {
+                max_w = nw
+                dom_size = bk.to_f64() / 2.0
+            }
+        }
+
+        // Reconstruct cells (split on large horizontal gaps) and full line text
+        let cells: Vec<CellSpan> = []
+        let line_buf = ""
+        let cell_buf = ""
+        let cell_x: f64 = row[0].x
+        let cell_end_x: f64 = row[0].end_x
+        let prev_end_x: f64 = row[0].x
+        let cell_gap_thresh = max_f64(14.0, 1.8 * dom_size)
+        let space_gap_thresh = max_f64(1.2, 0.22 * dom_size)
+
+        for i in 0..row.len() {
+            let sp = row[i]
+            if i == 0 {
+                line_buf.push(sp.text)
+                cell_buf.push(sp.text)
+                cell_x = sp.x
+                cell_end_x = sp.end_x
+                prev_end_x = sp.end_x
+            } else {
+                let gap = sp.x - prev_end_x
+                if gap >= cell_gap_thresh {
+                    let ctext = collapse_spaces(cell_buf)
+                    if ctext.len() > 0 {
+                        cells.push(CellSpan { x: cell_x, end_x: cell_end_x, text: ctext })
+                    }
+                    cell_buf = sp.text.clone()
+                    cell_x = sp.x
+                    cell_end_x = sp.end_x
+                    if !line_buf.ends_with(" ") && !sp.text.starts_with(" ") {
+                        line_buf.push(" ")
+                    }
+                    line_buf.push(sp.text)
+                } else {
+                    if gap >= space_gap_thresh && !line_buf.ends_with(" ") && !sp.text.starts_with(" ") {
+                        line_buf.push(" ")
+                        cell_buf.push(" ")
+                    }
+                    line_buf.push(sp.text)
+                    cell_buf.push(sp.text)
+                    if sp.end_x > cell_end_x { cell_end_x = sp.end_x }
+                }
+                if sp.end_x > prev_end_x { prev_end_x = sp.end_x }
+            }
+        }
+        let last_cell = collapse_spaces(cell_buf)
+        if last_cell.len() > 0 {
+            cells.push(CellSpan { x: cell_x, end_x: cell_end_x, text: last_cell })
+        }
+        let full_text = collapse_spaces(line_buf)
+        if full_text.len() > 0 {
+            lines.push(TextLine {
+                y: row[0].y,
+                font_size: dom_size,
+                is_bold: total_chars > 0 && bold_chars * 2 >= total_chars,
+                x: row[0].x,
+                text: full_text,
+                cells,
+            })
+        }
+    }
+    lines
+}
+
+// ============================================================================
+// Leading estimation, list markers & table detection
+// ============================================================================
+
+priv fn estimate_typical_leading(lines: [TextLine], body_size: f64) -> f64 {
+    let gaps: Vec<f64> = []
+    for i in 1..lines.len() {
+        let prev = lines[i - 1]
+        let cur = lines[i]
+        // Only measure line spacing between consecutive body-sized lines
+        if abs_f64(prev.font_size - body_size) > 1.5 || abs_f64(cur.font_size - body_size) > 1.5 {
+            continue
+        }
+        let dy = prev.y - cur.y
+        if dy > body_size * 0.8 && dy < body_size * 2.2 {
+            gaps.push(dy)
+        }
+    }
+    if gaps.len() == 0 {
+        return body_size * 1.25
+    }
+    gaps.sort_by { a, b =>
+        if a < b { .Less } else if a > b { .Greater } else { .Equal }
+    }
+    // Use the lower-middle value (robust against paragraph breaks inflating the median)
+    gaps[(gaps.len() - 1) / 2]
+}
+
+priv fn parse_list_item(text: str) -> Option<(bool, str, str)> {
+    let trimmed = text.trim()
+    if trimmed.len() == 0 { return .None }
+    // Unicode bullets: • (U+2022), · (U+00B7), ◦ (U+25E6), ▪ (U+25AA), ▸ (U+25B8), ‣ (U+2023), ⁃ (U+2043)
+    for ch in trimmed.chars() {
+        if ch == 0x2022 || ch == 0x00B7 || ch == 0x25E6 || ch == 0x25AA
+            || ch == 0x25B8 || ch == 0x2023 || ch == 0x2043
+        {
+            let first = ""
+            std.text.push_scalar(mut first, ch)
+            let rest = trimmed[first.len()..].trim()
+            if rest.len() > 0 {
+                return .Some((false, "-", rest))
+            }
+            return .None
+        }
+        break
+    }
+    // ASCII bullets: "- ", "* ", "+ "
+    if (trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")) && trimmed.len() > 2 {
+        return .Some((false, "-", trimmed[2..].trim()))
+    }
+    // Ordered list: digits followed by `. ` or `) `
+    let i: u64 = 0
+    while i < trimmed.len() && i < 6 {
+        let b = trimmed.byte(i)
+        if b >= '0' && b <= '9' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    if i > 0 && i + 1 < trimmed.len() {
+        let sep = trimmed.byte(i)
+        let sp = trimmed.byte(i + 1)
+        if (sep == '.' || sep == ')') && sp == ' ' {
+            let num_part = trimmed[0..i].clone()
+            let rest = trimmed[(i + 2)..].trim()
+            if rest.len() > 0 {
+                return .Some((true, "${num_part}.", rest))
+            }
+        }
+    }
+    .None
+}
+
+priv fn heading_level(line: TextLine, body_size: f64) -> Option<u8> {
+    if line.text.len() > 160 || line.text.len() == 0 {
+        return .None
+    }
+    let ratio = line.font_size / body_size
+    if ratio >= 1.6 {
+        .Some(1)
+    } else if ratio >= 1.3 {
+        .Some(2)
+    } else if ratio >= 1.15 {
+        .Some(3)
+    } else {
+        .None
+    }
+}
+
+priv fn is_table_aligned(row_a: [CellSpan], row_b: [CellSpan], tol: f64) -> bool {
+    if row_a.len() < 2 || row_b.len() < 2 { return false }
+    if row_a.len() != row_b.len() { return false }
+    let matches: u64 = 0
+    for i in 0..row_a.len() {
+        if abs_f64(row_a[i].x - row_b[i].x) <= tol {
+            matches += 1
+        }
+    }
+    matches == row_a.len()
+}
+
+priv fn is_table_run(lines: [TextLine], start: u64, body_size: f64, typical_leading: f64) -> u64 {
+    if start >= lines.len() || lines[start].cells.len() < 2 {
+        return 0
+    }
+    if heading_level(lines[start], body_size).is_some() {
+        return 0
+    }
+    let tol = max_f64(18.0, body_size * 1.5)
+    let end = start + 1
+    while end < lines.len() {
+        let prev = lines[end - 1]
+        let cur = lines[end]
+        let dy = prev.y - cur.y
+        if dy > typical_leading * 2.2 { break }
+        if heading_level(cur, body_size).is_some() { break }
+        if !is_table_aligned(lines[start].cells, cur.cells, tol) { break }
+        end += 1
+    }
+    let count = end - start
+    if count >= 2 { count } else { 0 }
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_lower(b: u8) -> bool {
+    b >= 'a' && b <= 'z'
+}
+
+priv fn merge_line_text(mut acc: str, next: str) {
+    if acc.len() == 0 {
+        acc.push(next)
+        return
+    }
+    // Simple de-hyphenation for wrapped words like "dokü-" + "mantasyon"
+    if acc.len() >= 2 && acc.ends_with("-") && !acc.ends_with(" -") && !acc.ends_with("--") {
+        let before = acc.byte(acc.len() - 2)
+        if is_ascii_alpha(before) && next.len() > 0 && is_ascii_lower(next.byte(0)) {
+            let trimmed: view str = acc[0..(acc.len() - 1)]
+            let merged = "${trimmed}${next}"
+            acc = merged
+            return
+        }
+    }
+    acc.push(" ")
+    acc.push(next)
+}
+
+// ============================================================================
+// Page & Document Building
+// ============================================================================
+
+/// Converts extracted page spans into a structured `Document`.
+pub fn build_document(raw_pages: [bpdf.text.PageSpans], title: Option<str>, total_pages: u64) -> Document {
+    let body_size = detect_body_font_size(raw_pages)
+    let doc_pages: Vec<DocPage> = []
+    for rp in raw_pages {
+        let lines = build_lines(rp.spans, body_size)
+        let leading = estimate_typical_leading(lines, body_size)
+        let blocks: Vec<DocBlock> = []
+        let para_buf = ""
+        let para_last_y: f64 = 0.0
+        let i: u64 = 0
+        while i < lines.len() {
+            // 1. Check table run starting here
+            let t_len = is_table_run(lines, i, body_size, leading)
+            if t_len >= 2 {
+                if para_buf.len() > 0 {
+                    blocks.push(.Paragraph { text: para_buf })
+                    para_buf = ""
+                }
+                let headers: Vec<str> = []
+                for c in lines[i].cells {
+                    headers.push(c.text.clone())
+                }
+                let rows: Vec<Vec<str>> = []
+                for r in (i + 1)..(i + t_len) {
+                    let row: Vec<str> = []
+                    for c in lines[r].cells {
+                        row.push(c.text.clone())
+                    }
+                    rows.push(move row)
+                }
+                blocks.push(.Table { headers, rows })
+                i += t_len
+                continue
+            }
+
+            let line = lines[i]
+            // 2. Check heading (merge consecutive same-level lines; demote long multi-line blocks to paragraph)
+            if heading_level(line, body_size) is .Some(lvl) {
+                if para_buf.len() > 0 {
+                    blocks.push(.Paragraph { text: para_buf })
+                    para_buf = ""
+                }
+                let h_buf = line.text.clone()
+                let h_last_y = line.y
+                let h_size = line.font_size
+                let h_lines: u64 = 1
+                let j = i + 1
+                while j < lines.len() {
+                    let nxt = lines[j]
+                    let nxt_lvl = heading_level(nxt, body_size)
+                    let dy = h_last_y - nxt.y
+                    if nxt_lvl is .Some(nl) && nl == lvl && dy >= -2.0 && dy <= h_size * 1.6 {
+                        merge_line_text(mut h_buf, nxt.text)
+                        h_last_y = nxt.y
+                        h_lines += 1
+                        j += 1
+                    } else {
+                        break
+                    }
+                }
+                if h_lines >= 3 || h_buf.len() > 160 {
+                    blocks.push(.Paragraph { text: h_buf })
+                } else {
+                    blocks.push(.Heading { level: lvl, text: h_buf })
+                }
+                i = j
+                continue
+            }
+
+            // 3. Check list item
+            if parse_list_item(line.text) is .Some((ordered, marker, item_text)) {
+                if para_buf.len() > 0 {
+                    blocks.push(.Paragraph { text: para_buf })
+                    para_buf = ""
+                }
+                blocks.push(.ListItem { ordered, marker, text: item_text })
+                i += 1
+                continue
+            }
+
+            // 4. Plain paragraph line (merge if close vertically)
+            if para_buf.len() == 0 {
+                para_buf = line.text.clone()
+                para_last_y = line.y
+            } else {
+                let dy = para_last_y - line.y
+                if dy >= -2.0 && dy <= leading * 1.45 {
+                    merge_line_text(mut para_buf, line.text)
+                    para_last_y = line.y
+                } else {
+                    blocks.push(.Paragraph { text: para_buf })
+                    para_buf = line.text.clone()
+                    para_last_y = line.y
+                }
+            }
+            i += 1
+        }
+        if para_buf.len() > 0 {
+            blocks.push(.Paragraph { text: para_buf })
+        }
+        doc_pages.push(DocPage {
+            page_num: rp.page_num,
+            blocks,
+        })
+    }
+    Document {
+        title: title.clone(),
+        total_pages,
+        body_font_size: body_size,
+        pages: doc_pages,
+    }
+}
+
+// ============================================================================
+// Markdown Rendering
+// ============================================================================
+
+priv fn escape_table_cell(s: str) -> str {
+    s.replace("|", "\\|")
+}
+
+/// Renders a structured `Document` to clean Markdown text.
+pub fn render_markdown(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    let non_empty_pages: u64 = 0
+    for p in doc.pages {
+        if p.blocks.len() == 0 { continue }
+        if non_empty_pages > 0 {
+            out.push_str("\n\n---\n\n")
+        }
+        non_empty_pages += 1
+        let prev_was_list = false
+        for bi in 0..p.blocks.len() {
+            let blk = p.blocks[bi]
+            if bi > 0 {
+                if prev_was_list && blk is .ListItem { ordered: _, marker: _, text: _ } {
+                    out.push_byte('\n')
+                } else {
+                    out.push_str("\n\n")
+                }
+            }
+            match blk {
+                .Heading { level, text } => {
+                    if level == 1 {
+                        out.push_str("# ")
+                    } else if level == 2 {
+                        out.push_str("## ")
+                    } else {
+                        out.push_str("### ")
+                    }
+                    out.push_str(text)
+                    prev_was_list = false
+                }
+                .Paragraph { text } => {
+                    out.push_str(text)
+                    prev_was_list = false
+                }
+                .ListItem { ordered: _, marker, text } => {
+                    out.push_str(marker)
+                    out.push_byte(' ')
+                    out.push_str(text)
+                    prev_was_list = true
+                }
+                .Table { headers, rows } => {
+                    let ncols = headers.len()
+                    out.push_str("| ")
+                    for ci in 0..ncols {
+                        if ci > 0 { out.push_str(" | ") }
+                        out.push_str(escape_table_cell(headers[ci]))
+                    }
+                    out.push_str(" |\n| ")
+                    for ci in 0..ncols {
+                        if ci > 0 { out.push_str(" | ") }
+                        out.push_str("---")
+                    }
+                    out.push_str(" |")
+                    for row in rows {
+                        out.push_str("\n| ")
+                        for ci in 0..ncols {
+                            if ci > 0 { out.push_str(" | ") }
+                            if ci < row.len() {
+                                out.push_str(escape_table_cell(row[ci]))
+                            }
+                        }
+                        out.push_str(" |")
+                    }
+                    prev_was_list = false
+                }
+            }
+        }
+    }
+    if out.len() > 0 {
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// JSON Rendering (for AI agents)
+// ============================================================================
+
+/// Renders a structured `Document` to RFC 8259 JSON.
+pub fn render_json(doc: Document) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"page_count\":")
+    out.push_u64(doc.total_pages)
+    if doc.title is .Some(t) && t.len() > 0 {
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, t)
+    }
+    out.push_str(",\"pages\":[")
+    for pi in 0..doc.pages.len() {
+        let p = doc.pages[pi]
+        if pi > 0 { out.push_byte(',') }
+        out.push_str("{\"page\":")
+        out.push_u64(p.page_num)
+        out.push_str(",\"headings\":[")
+        let h_count: u64 = 0
+        for blk in p.blocks {
+            if blk is .Heading { level: _, text } {
+                if h_count > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, text)
+                h_count += 1
+            }
+        }
+        out.push_str("],\"blocks\":[")
+        for bi in 0..p.blocks.len() {
+            if bi > 0 { out.push_byte(',') }
+            match p.blocks[bi] {
+                .Heading { level, text } => {
+                    out.push_str("{\"type\":\"heading\",\"level\":")
+                    out.push_u64(level.to_u64())
+                    out.push_str(",\"text\":")
+                    std.json.push_str(mut out, text)
+                    out.push_byte('}')
+                }
+                .Paragraph { text } => {
+                    out.push_str("{\"type\":\"paragraph\",\"text\":")
+                    std.json.push_str(mut out, text)
+                    out.push_byte('}')
+                }
+                .ListItem { ordered, marker, text } => {
+                    out.push_str("{\"type\":\"list_item\",\"ordered\":")
+                    if ordered { out.push_str("true") } else { out.push_str("false") }
+                    out.push_str(",\"marker\":")
+                    std.json.push_str(mut out, marker)
+                    out.push_str(",\"text\":")
+                    std.json.push_str(mut out, text)
+                    out.push_byte('}')
+                }
+                .Table { headers, rows } => {
+                    out.push_str("{\"type\":\"table\",\"headers\":[")
+                    for hi in 0..headers.len() {
+                        if hi > 0 { out.push_byte(',') }
+                        std.json.push_str(mut out, headers[hi])
+                    }
+                    out.push_str("],\"rows\":[")
+                    for ri in 0..rows.len() {
+                        if ri > 0 { out.push_byte(',') }
+                        out.push_byte('[')
+                        let r = rows[ri]
+                        for ci in 0..r.len() {
+                            if ci > 0 { out.push_byte(',') }
+                            std.json.push_str(mut out, r[ci])
+                        }
+                        out.push_byte(']')
+                    }
+                    out.push_str("]}")
+                }
+            }
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "headings paragraphs and lists convert to clean markdown" {
+    let spans: Vec<bpdf.text.TextSpan> = [
+        bpdf.text.TextSpan { x: 72.0, y: 740.0, end_x: 200.0, font_size: 24.0, is_bold: true, text: "Annual Report" },
+        bpdf.text.TextSpan { x: 72.0, y: 700.0, end_x: 180.0, font_size: 16.0, is_bold: true, text: "Overview" },
+        bpdf.text.TextSpan { x: 72.0, y: 675.0, end_x: 320.0, font_size: 11.0, is_bold: false, text: "This is the first line of a" },
+        bpdf.text.TextSpan { x: 72.0, y: 660.0, end_x: 300.0, font_size: 11.0, is_bold: false, text: "single merged paragraph." },
+        bpdf.text.TextSpan { x: 72.0, y: 625.0, end_x: 250.0, font_size: 11.0, is_bold: false, text: "This is a second paragraph." },
+        bpdf.text.TextSpan { x: 72.0, y: 595.0, end_x: 200.0, font_size: 11.0, is_bold: false, text: "• First item" },
+        bpdf.text.TextSpan { x: 72.0, y: 580.0, end_x: 200.0, font_size: 11.0, is_bold: false, text: "• Second item" },
+    ]
+    let page = bpdf.text.PageSpans { page_num: 1, width: 612.0, height: 792.0, spans }
+    let doc = build_document([page], .Some("Report"), 1)
+    let md = render_markdown(doc)
+    assert md.contains("# Annual Report")
+    assert md.contains("## Overview")
+    assert md.contains("This is the first line of a single merged paragraph.")
+    assert md.contains("\n\nThis is a second paragraph.")
+    assert md.contains("- First item\n- Second item")
+}
+
+test "aligned X/Y columns convert to markdown table" {
+    let spans: Vec<bpdf.text.TextSpan> = [
+        bpdf.text.TextSpan { x: 72.0, y: 700.0, end_x: 110.0, font_size: 11.0, is_bold: true, text: "Name" },
+        bpdf.text.TextSpan { x: 220.0, y: 700.0, end_x: 260.0, font_size: 11.0, is_bold: true, text: "Score" },
+        bpdf.text.TextSpan { x: 72.0, y: 684.0, end_x: 105.0, font_size: 11.0, is_bold: false, text: "Alice" },
+        bpdf.text.TextSpan { x: 220.0, y: 684.0, end_x: 240.0, font_size: 11.0, is_bold: false, text: "95" },
+        bpdf.text.TextSpan { x: 72.0, y: 668.0, end_x: 95.0, font_size: 11.0, is_bold: false, text: "Bob" },
+        bpdf.text.TextSpan { x: 220.0, y: 668.0, end_x: 240.0, font_size: 11.0, is_bold: false, text: "88" },
+    ]
+    let page = bpdf.text.PageSpans { page_num: 1, width: 612.0, height: 792.0, spans }
+    let doc = build_document([page], .None, 1)
+    let md = render_markdown(doc)
+    assert md.contains("| Name | Score |")
+    assert md.contains("| --- | --- |")
+    assert md.contains("| Alice | 95 |")
+    assert md.contains("| Bob | 88 |")
+}
+
+test "render_json emits valid structured JSON" {
+    let spans: Vec<bpdf.text.TextSpan> = [
+        bpdf.text.TextSpan { x: 72.0, y: 740.0, end_x: 200.0, font_size: 20.0, is_bold: true, text: "Türkçe Başlık" },
+        bpdf.text.TextSpan { x: 72.0, y: 700.0, end_x: 240.0, font_size: 11.0, is_bold: false, text: "Örnek \"alıntı\" metin." },
+    ]
+    let page = bpdf.text.PageSpans { page_num: 1, width: 612.0, height: 792.0, spans }
+    let doc = build_document([page], .Some("Test"), 1)
+    let json = render_json(doc)
+    assert json.contains("\"page_count\":1")
+    assert json.contains("\"headings\":[\"Türkçe Başlık\"]")
+    assert json.contains("\\\"alıntı\\\"")
+    // Verify it parses cleanly as strict RFC 8259 JSON via std.json.Cursor
+    let c = std.json.Cursor.new(json)
+    let pc = c.field("page_count")?.as_u64()?
+    assert pc == 1
+}
+
+test "multi-line lead styled larger than body demotes to paragraph" {
+    let spans: Vec<bpdf.text.TextSpan> = [
+        bpdf.text.TextSpan { x: 72.0, y: 740.0, end_x: 220.0, font_size: 24.0, is_bold: true, text: "Main Title" },
+        bpdf.text.TextSpan { x: 72.0, y: 700.0, end_x: 340.0, font_size: 15.0, is_bold: false, text: "First line of a larger intro" },
+        bpdf.text.TextSpan { x: 72.0, y: 682.0, end_x: 340.0, font_size: 15.0, is_bold: false, text: "second line continuing nicely" },
+        bpdf.text.TextSpan { x: 72.0, y: 664.0, end_x: 300.0, font_size: 15.0, is_bold: false, text: "third line finishing the lead." },
+        bpdf.text.TextSpan { x: 72.0, y: 630.0, end_x: 300.0, font_size: 11.0, is_bold: false, text: "Body paragraph text one two three four five six seven eight." },
+        bpdf.text.TextSpan { x: 72.0, y: 615.0, end_x: 300.0, font_size: 11.0, is_bold: false, text: "More body text so eleven pt stays dominant body size here." },
+    ]
+    let page = bpdf.text.PageSpans { page_num: 1, width: 612.0, height: 792.0, spans }
+    let doc = build_document([page], .None, 1)
+    let md = render_markdown(doc)
+    assert md.contains("# Main Title")
+    assert !md.contains("## First line")
+    assert md.contains("First line of a larger intro second line continuing nicely third line finishing the lead.")
+}

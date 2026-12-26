@@ -1,0 +1,241 @@
+namespace bpdf
+
+/// Helper to assemble a valid classic PDF with accurate byte-offset xref table.
+priv fn build_test_pdf(objects: [Vec<u8>], root_obj: u64, info_obj: Option<u64>, extra_trailer: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_str("%PDF-1.4\n%")
+    out.push_byte(0xE2)
+    out.push_byte(0xE3)
+    out.push_byte(0xCF)
+    out.push_byte(0xD3)
+    out.push_byte('\n')
+    let offsets: Vec<u64> = []
+    offsets.push(0) // object 0
+    for i in 0..objects.len() {
+        offsets.push(out.len())
+        out.push_u64(i + 1)
+        out.push_str(" 0 obj\n")
+        out.push_bytes(objects[i])
+        out.push_str("\nendobj\n")
+    }
+    let xref_off = out.len()
+    out.push_str("xref\n0 ")
+    out.push_u64(objects.len() + 1)
+    out.push_str("\n0000000000 65535 f \n")
+    for i in 1..offsets.len() {
+        let s = ""
+        std.text.push_u64_pad_start(mut s, offsets[i], 10, std.text.Char('0'))
+        out.push_str(s)
+        out.push_str(" 00000 n \n")
+    }
+    out.push_str("trailer\n<< /Size ")
+    out.push_u64(objects.len() + 1)
+    out.push_str(" /Root ")
+    out.push_u64(root_obj)
+    out.push_str(" 0 R")
+    if info_obj is .Some(io) {
+        out.push_str(" /Info ")
+        out.push_u64(io)
+        out.push_str(" 0 R")
+    }
+    if extra_trailer.len() > 0 {
+        out.push_byte(' ')
+        out.push_str(extra_trailer)
+    }
+    out.push_str(" >>\nstartxref\n")
+    out.push_u64(xref_off)
+    out.push_str("\n%%EOF\n")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn make_flate_stream_obj(content: [u8]) -> Vec<u8> {
+    let comp = std.compress.deflate.deflate_zlib(content)
+    let out = std.bytes.Bytes.new()
+    out.push_str("<< /Filter /FlateDecode /Length ")
+    out.push_u64(comp.len())
+    out.push_str(" >>\nstream\n")
+    out.push_bytes(comp)
+    out.push_str("\nendstream")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn str_obj(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+test "end-to-end FlateDecode PDF with headings, paragraphs, lists, and table" {
+    let stream_src = """
+    BT
+    /F1 24 Tf 1 0 0 1 72 740 Tm (Blood PDF Engine) Tj
+    /F1 16 Tf 1 0 0 1 72 700 Tm (Architecture) Tj
+    /F1 11 Tf 1 0 0 1 72 676 Tm (First line of a clean) Tj
+    /F1 11 Tf 1 0 0 1 72 662 Tm (merged paragraph.) Tj
+    /F1 11 Tf 1 0 0 1 72 630 Tm (Second standalone paragraph.) Tj
+    /F1 11 Tf 1 0 0 1 72 600 Tm (\\200 Fast zero-dep parser) Tj
+    /F1 11 Tf 1 0 0 1 72 585 Tm (\\200 Pure Blood safety) Tj
+    /F1 11 Tf 1 0 0 1 72 555 Tm (1. Step one) Tj
+    /F1 11 Tf 1 0 0 1 72 540 Tm (2. Step two) Tj
+    /F1 11 Tf 1 0 0 1 72 505 Tm (Module) Tj
+    /F1 11 Tf 1 0 0 1 220 505 Tm (Role) Tj
+    /F1 11 Tf 1 0 0 1 72 490 Tm (parser) Tj
+    /F1 11 Tf 1 0 0 1 220 490 Tm (xref) Tj
+    /F1 11 Tf 1 0 0 1 72 475 Tm (deflate) Tj
+    /F1 11 Tf 1 0 0 1 220 475 Tm (zlib) Tj
+    ET
+    """
+    let objs: Vec<Vec<u8>> = [
+        str_obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        str_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"),
+        str_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /PDFDocEncoding >>"),
+        make_flate_stream_obj(stream_src),
+        // Info dict with UTF-16BE Turkish title "Rapor şğı"
+        str_obj("<< /Title <FEFF005200610070006F00720020015F011F0131> >>"),
+    ]
+    let pdf = build_test_pdf(objs, 1, .Some(6), "")
+    let md_res = pdf_to_markdown(pdf)
+    assert md_res is .Ok(_)
+    if md_res is .Ok(md) {
+        assert md.contains("# Blood PDF Engine")
+        assert md.contains("## Architecture")
+        assert md.contains("First line of a clean merged paragraph.")
+        assert md.contains("\n\nSecond standalone paragraph.")
+        assert md.contains("- Fast zero-dep parser\n- Pure Blood safety")
+        assert md.contains("1. Step one\n2. Step two")
+        assert md.contains("| Module | Role |")
+        assert md.contains("| parser | xref |")
+        assert md.contains("| deflate | zlib |")
+    }
+    let json_res = pdf_to_json(pdf, ConvertOptions {})
+    assert json_res is .Ok(_)
+    if json_res is .Ok(js) {
+        assert js.contains("\"title\":\"Rapor şğı\"")
+        assert js.contains("\"page_count\":1")
+        let cur = std.json.Cursor.new(js)
+        assert cur.field("page_count")?.as_u64()? == 1
+    }
+}
+
+test "multi-page PDF with page range and blank page" {
+    let p1 = make_flate_stream_obj("BT /F1 12 Tf 1 0 0 1 72 720 Tm (Page One Text) Tj ET")
+    let p2 = make_flate_stream_obj("")
+    let p3 = make_flate_stream_obj("BT /F1 12 Tf 1 0 0 1 72 720 Tm (Page Three Text) Tj ET")
+    let objs: Vec<Vec<u8>> = [
+        str_obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        str_obj("<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 7 0 R >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 8 0 R >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 6 0 R >> >> /Contents 9 0 R >>"),
+        str_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+        p1,
+        p2,
+        p3,
+    ]
+    let pdf = build_test_pdf(objs, 1, .None, "")
+    let full = pdf_to_markdown(pdf)
+    assert full is .Ok(_)
+    if full is .Ok(md) {
+        assert md.contains("Page One Text")
+        assert md.contains("Page Three Text")
+    }
+    let sub = pdf_to_markdown_with_options(pdf, ConvertOptions { page_start: 3, page_end: 3 })
+    assert sub is .Ok(_)
+    if sub is .Ok(md) {
+        assert !md.contains("Page One Text")
+        assert md.contains("Page Three Text")
+    }
+    // Selecting only the blank page reports NoTextLayer { scanned: false }
+    let blank = pdf_to_markdown_with_options(pdf, ConvertOptions { page_start: 2, page_end: 2 })
+    assert blank is .Err(.NoTextLayer { scanned: false })
+}
+
+test "ToUnicode CMap decodes Turkish characters accurately" {
+    let cmap = """
+    /CIDInit /ProcSet findresource begin
+    12 dict begin
+    begincmap
+    1 begincodespacerange
+    <0001> <FFFF>
+    endcodespacerange
+    6 beginbfchar
+    <0001> <011F>
+    <0002> <011E>
+    <0003> <015F>
+    <0004> <015E>
+    <0005> <0131>
+    <0006> <0130>
+    endbfchar
+    endcmap
+    """
+    let stream = make_flate_stream_obj("BT /F1 12 Tf 1 0 0 1 72 720 Tm <000100020003000400050006> Tj ET")
+    let objs: Vec<Vec<u8>> = [
+        str_obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        str_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>"),
+        str_obj("<< /Type /Font /Subtype /Type0 /BaseFont /CustomTurkish /Encoding /Identity-H /ToUnicode 5 0 R >>"),
+        make_flate_stream_obj(cmap),
+        stream,
+    ]
+    let pdf = build_test_pdf(objs, 1, .None, "")
+    let res = pdf_to_markdown(pdf)
+    assert res is .Ok(_)
+    if res is .Ok(md) {
+        assert md.contains("ğĞşŞıİ")
+    }
+}
+
+test "Encoding Differences decodes Turkish glyph names" {
+    let stream = make_flate_stream_obj("BT /F1 12 Tf 1 0 0 1 72 720 Tm (\\201\\202\\203\\204\\205\\206) Tj ET")
+    let objs: Vec<Vec<u8>> = [
+        str_obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        str_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"),
+        str_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding << /BaseEncoding /WinAnsiEncoding /Differences [129 /gbreve /scedilla /dotlessi /Idotaccent /ccedilla /odieresis] >> >>"),
+        stream,
+    ]
+    let pdf = build_test_pdf(objs, 1, .None, "")
+    let res = pdf_to_markdown(pdf)
+    assert res is .Ok(_)
+    if res is .Ok(md) {
+        assert md.contains("ğşıİçö")
+    }
+}
+
+test "scanned image-only PDF returns descriptive NoTextLayer error" {
+    let img_obj = str_obj("<< /Type /XObject /Subtype /Image /Width 10 /Height 10 /Length 4 >>\nstream\n1234\nendstream")
+    let objs: Vec<Vec<u8>> = [
+        str_obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        str_obj("<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        str_obj("<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 4 0 R >> >> /Contents 5 0 R >>"),
+        img_obj,
+        make_flate_stream_obj("q 612 0 0 792 0 0 cm /Im1 Do Q"),
+    ]
+    let pdf = build_test_pdf(objs, 1, .None, "")
+    let res = pdf_to_markdown(pdf)
+    assert res is .Err(.NoTextLayer { scanned: true })
+    if res is .Err(e) {
+        assert e.message().contains("OCR")
+    }
+}
+
+test "encrypted PDF returns Encrypted error" {
+    let objs: Vec<Vec<u8>> = [
+        str_obj("<< /Type /Catalog /Pages 2 0 R >>"),
+        str_obj("<< /Type /Pages /Kids [] /Count 0 >>"),
+        str_obj("<< /Filter /Standard /V 2 /R 3 >>"),
+    ]
+    let pdf = build_test_pdf(objs, 1, .None, "/Encrypt 3 0 R")
+    let res = pdf_to_markdown(pdf)
+    assert res is .Err(.Encrypted)
+}
+
+test "parse_page_range covers valid and invalid specs" {
+    assert parse_page_range("1-5") is .Ok((1, 5))
+    assert parse_page_range("3") is .Ok((3, 3))
+    assert parse_page_range("2-") is .Ok((2, 0))
+    assert parse_page_range("-4") is .Ok((0, 4))
+    assert parse_page_range("5-2") is .Err(_)
+    assert parse_page_range("0") is .Err(_)
+    assert parse_page_range("") is .Err(_)
+    assert parse_page_range("abc") is .Err(_)
+}

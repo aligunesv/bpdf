@@ -1,0 +1,1434 @@
+namespace bpdf.text
+
+/// Extracted text fragment with page-space coordinates and font metrics.
+pub struct TextSpan {
+    pub x: f64
+    pub y: f64
+    pub end_x: f64
+    pub font_size: f64
+    pub is_bold: bool
+    pub text: str
+}
+
+/// All extracted spans for a single PDF page.
+pub struct PageSpans {
+    pub page_num: u64
+    pub width: f64
+    pub height: f64
+    pub spans: Vec<TextSpan>
+}
+
+@derive(Copy, Eq, Show)
+pub enum BaseEncoding {
+    WinAnsi
+    PDFDoc
+    MacRoman
+    Identity
+}
+
+@derive(Copy)
+pub struct CodeSpace {
+    pub low: u32
+    pub high: u32
+    pub byte_len: u64
+}
+
+pub struct BfRange {
+    pub low: u32
+    pub high: u32
+    pub base_bytes: Vec<u8>
+    pub array_targets: Vec<str>
+}
+
+pub struct ToUnicodeCMap {
+    pub codespaces: Vec<CodeSpace>
+    pub bf_char: Map<u32, str>
+    pub bf_range: Vec<BfRange>
+    pub two_byte_default: bool
+}
+
+pub struct FontInfo {
+    pub base_font: str
+    pub is_bold: bool
+    pub encoding: BaseEncoding
+    pub differences: Map<u64, str>
+    pub to_unicode: Option<ToUnicodeCMap>
+    pub is_two_byte: bool
+    pub first_char: u64
+    pub widths: Vec<f64>
+    pub missing_width: f64
+}
+
+// ============================================================================
+// PDFDocEncoding / WinAnsi / MacRoman / UTF-16BE decoders
+// ============================================================================
+
+/// Decodes a PDF text string (used in `/Info` metadata etc.): handles UTF-16BE,
+/// UTF-16LE, UTF-8 BOM, and PDFDocEncoding.
+pub fn decode_pdf_text_string(raw: [u8]) -> str {
+    if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
+        return decode_utf16_be(raw[2..])
+    }
+    if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
+        return decode_utf16_le(raw[2..])
+    }
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        return std.text.from_utf8_lossy(raw[3..])
+    }
+    decode_pdfdoc(raw)
+}
+
+/// Decodes raw UTF-16BE bytes (without BOM) into an owned UTF-8 `str`.
+pub fn decode_utf16_be(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let u: u32 = (raw[i].to_u32() << 8) | raw[i + 1].to_u32()
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < raw.len() {
+            let low: u32 = (raw[i].to_u32() << 8) | raw[i + 1].to_u32()
+            if low >= 0xDC00 && low <= 0xDFFF {
+                let cp: u32 = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                out.push_scalar(cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            out.push_scalar(0xFFFD)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Decodes raw UTF-16LE bytes (without BOM) into an owned UTF-8 `str`.
+pub fn decode_utf16_le(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let u: u32 = (raw[i + 1].to_u32() << 8) | raw[i].to_u32()
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < raw.len() {
+            let low: u32 = (raw[i + 1].to_u32() << 8) | raw[i].to_u32()
+            if low >= 0xDC00 && low <= 0xDFFF {
+                let cp: u32 = 0x10000 + ((u - 0xD800) << 10) + (low - 0xDC00)
+                out.push_scalar(cp)
+                i += 2
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            out.push_scalar(0xFFFD)
+        } else {
+            out.push_scalar(u)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn pdfdoc_char(b: u8) -> u32 {
+    if b < 0x80 && b != 0x18 && b != 0x19 && b != 0x1A && b != 0x1B && b != 0x1C && b != 0x1D && b != 0x1E && b != 0x1F {
+        return b.to_u32()
+    }
+    if b >= 0xA1 && b <= 0xFF && b != 0xAD {
+        return b.to_u32()
+    }
+    match b {
+        0x18 => 0x02D8
+        0x19 => 0x02C7
+        0x1A => 0x02C6
+        0x1B => 0x02D9
+        0x1C => 0x02DD
+        0x1D => 0x02DB
+        0x1E => 0x02DA
+        0x1F => 0x02DC
+        0x80 => 0x2022 // bullet
+        0x81 => 0x2020 // dagger
+        0x82 => 0x2021 // daggerdbl
+        0x83 => 0x2026 // ellipsis
+        0x84 => 0x2014 // emdash
+        0x85 => 0x2013 // endash
+        0x86 => 0x0192 // florin
+        0x87 => 0x2044 // fraction
+        0x88 => 0x2039 // guilsinglleft
+        0x89 => 0x203A // guilsinglright
+        0x8A => 0x2212 // minus
+        0x8B => 0x2030 // perthousand
+        0x8C => 0x201E // quotedblbase
+        0x8D => 0x201C // quotedblleft
+        0x8E => 0x201D // quotedblright
+        0x8F => 0x2018 // quoteleft
+        0x90 => 0x2019 // quoteright
+        0x91 => 0x201A // quotesinglbase
+        0x92 => 0x2122 // trademark
+        0x93 => 0xFB01 // fi
+        0x94 => 0xFB02 // fl
+        0x95 => 0x0141 // Lslash
+        0x96 => 0x0152 // OE
+        0x97 => 0x0160 // Scaron
+        0x98 => 0x0178 // Ydieresis
+        0x99 => 0x017D // Zcaron
+        0x9A => 0x0131 // dotlessi (Turkish ı)
+        0x9B => 0x0142 // lslash
+        0x9C => 0x0153 // oe
+        0x9D => 0x0161 // scaron
+        0x9E => 0x017E // zcaron
+        0xA0 => 0x20AC // Euro
+        0xAD => 0x00AD
+        _ => b.to_u32()
+    }
+}
+
+pub fn decode_pdfdoc(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        out.push_scalar(pdfdoc_char(raw[i]))
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn macroman_char(b: u8) -> u32 {
+    if b < 0x80 { return b.to_u32() }
+    match b {
+        0x80 => 0x00C4
+        0x81 => 0x00C5
+        0x82 => 0x00C7 // Ç
+        0x83 => 0x00C9
+        0x84 => 0x00D1
+        0x85 => 0x00D6 // Ö
+        0x86 => 0x00DC // Ü
+        0x87 => 0x00E1
+        0x88 => 0x00E0
+        0x89 => 0x00E2
+        0x8A => 0x00E4
+        0x8B => 0x00E3
+        0x8C => 0x00E5
+        0x8D => 0x00E7 // ç
+        0x8E => 0x00E9
+        0x8F => 0x00E8
+        0x90 => 0x00EA
+        0x91 => 0x00EB
+        0x92 => 0x00ED
+        0x93 => 0x00EC
+        0x94 => 0x00EE
+        0x95 => 0x00EF
+        0x96 => 0x00F1
+        0x97 => 0x00F3
+        0x98 => 0x00F2
+        0x99 => 0x00F4
+        0x9A => 0x00F6 // ö
+        0x9B => 0x00F5
+        0x9C => 0x00FA
+        0x9D => 0x00F9
+        0x9E => 0x00FB
+        0x9F => 0x00FC // ü
+        0xA0 => 0x2020
+        0xA1 => 0x00B0
+        0xA2 => 0x00A2
+        0xA3 => 0x00A3
+        0xA4 => 0x00A7
+        0xA5 => 0x2022 // bullet
+        0xA6 => 0x00B6
+        0xA7 => 0x00DF
+        0xA8 => 0x00AE
+        0xA9 => 0x00A9
+        0xAA => 0x2122
+        0xC7 => 0x00AB
+        0xC8 => 0x00BB
+        0xC9 => 0x2026
+        0xCA => 0x0020
+        0xD0 => 0x2013
+        0xD1 => 0x2014
+        0xD2 => 0x201C
+        0xD3 => 0x201D
+        0xD4 => 0x2018
+        0xD5 => 0x2019
+        0xDB => 0x20AC
+        0xDE => 0xFB01
+        0xDF => 0xFB02
+        0xF5 => 0x0131 // dotlessi (Turkish ı)
+        _ => b.to_u32()
+    }
+}
+
+priv fn winansi_char(b: u8) -> u32 {
+    if b < 0x80 || b >= 0xA0 {
+        return b.to_u32()
+    }
+    match b {
+        0x80 => 0x20AC // €
+        0x82 => 0x201A
+        0x83 => 0x0192
+        0x84 => 0x201E
+        0x85 => 0x2026
+        0x86 => 0x2020
+        0x87 => 0x2021
+        0x88 => 0x02C6
+        0x89 => 0x2030
+        0x8A => 0x0160
+        0x8B => 0x2039
+        0x8C => 0x0152
+        0x8E => 0x017D
+        0x91 => 0x2018
+        0x92 => 0x2019
+        0x93 => 0x201C
+        0x94 => 0x201D
+        0x95 => 0x2022 // bullet
+        0x96 => 0x2013 // endash
+        0x97 => 0x2014 // emdash
+        0x98 => 0x02DC
+        0x99 => 0x2122
+        0x9A => 0x0161
+        0x9B => 0x203A
+        0x9C => 0x0153
+        0x9E => 0x017E
+        0x9F => 0x0178
+        _ => b.to_u32()
+    }
+}
+
+/// Maps common PostScript glyph names (including Turkish letters & ligatures) to Unicode text.
+priv fn glyph_name_to_str(name: str) -> Option<str> {
+    if name.len() == 1 {
+        return .Some(name.clone())
+    }
+    // Check `uniXXXX` or `uXXXX` hex glyph names
+    if name.starts_with("uni") && name.len() == 7 {
+        let cp = parse_hex_u32(name[3..7])
+        if cp is .Some(c) {
+            let s = ""
+            std.text.push_scalar(mut s, c)
+            return .Some(s)
+        }
+    }
+    match name {
+        // Turkish characters
+        "gbreve" => .Some("ğ")
+        "Gbreve" => .Some("Ğ")
+        "scedilla" => .Some("ş")
+        "Scedilla" => .Some("Ş")
+        "dotlessi" => .Some("ı")
+        "Idotaccent" => .Some("İ")
+        "ccedilla" => .Some("ç")
+        "Ccedilla" => .Some("Ç")
+        "odieresis" => .Some("ö")
+        "Odieresis" => .Some("Ö")
+        "udieresis" => .Some("ü")
+        "Udieresis" => .Some("Ü")
+        // Common European accented letters
+        "aacute" => .Some("á")
+        "Aacute" => .Some("Á")
+        "agrave" => .Some("à")
+        "Agrave" => .Some("À")
+        "acircumflex" => .Some("â")
+        "Acircumflex" => .Some("Â")
+        "adieresis" => .Some("ä")
+        "Adieresis" => .Some("Ä")
+        "eacute" => .Some("é")
+        "Eacute" => .Some("É")
+        "egrave" => .Some("è")
+        "Egrave" => .Some("È")
+        "ecircumflex" => .Some("ê")
+        "Ecircumflex" => .Some("Ê")
+        "edieresis" => .Some("ë")
+        "Edieresis" => .Some("Ë")
+        "iacute" => .Some("í")
+        "Iacute" => .Some("Í")
+        "icircumflex" => .Some("î")
+        "Icircumflex" => .Some("Î")
+        "oacute" => .Some("ó")
+        "Oacute" => .Some("Ó")
+        "ocircumflex" => .Some("ô")
+        "Ocircumflex" => .Some("Ô")
+        "uacute" => .Some("ú")
+        "Uacute" => .Some("Ú")
+        "ucircumflex" => .Some("û")
+        "Ucircumflex" => .Some("Û")
+        "ntilde" => .Some("ñ")
+        "Ntilde" => .Some("Ñ")
+        "germandbls" => .Some("ß")
+        // Ligatures
+        "fi" => .Some("fi")
+        "fl" => .Some("fl")
+        "ff" => .Some("ff")
+        "ffi" => .Some("ffi")
+        "ffl" => .Some("ffl")
+        // Punctuation & symbols
+        "space" => .Some(" ")
+        "nbspace" => .Some(" ")
+        "exclam" => .Some("!")
+        "quotedbl" => .Some("\"")
+        "numbersign" => .Some("#")
+        "dollar" => .Some("$")
+        "percent" => .Some("%")
+        "ampersand" => .Some("&")
+        "quotesingle" => .Some("'")
+        "parenleft" => .Some("(")
+        "parenright" => .Some(")")
+        "asterisk" => .Some("*")
+        "plus" => .Some("+")
+        "comma" => .Some(",")
+        "hyphen" => .Some("-")
+        "minus" => .Some("-")
+        "period" => .Some(".")
+        "slash" => .Some("/")
+        "colon" => .Some(":")
+        "semicolon" => .Some(";")
+        "less" => .Some("<")
+        "equal" => .Some("=")
+        "greater" => .Some(">")
+        "question" => .Some("?")
+        "at" => .Some("@")
+        "bracketleft" => .Some("[")
+        "backslash" => .Some("\\")
+        "bracketright" => .Some("]")
+        "asciicircum" => .Some("^")
+        "underscore" => .Some("_")
+        "braceleft" => .Some("{")
+        "bar" => .Some("|")
+        "braceright" => .Some("}")
+        "asciitilde" => .Some("~")
+        "bullet" => .Some("•")
+        "endash" => .Some("–")
+        "emdash" => .Some("—")
+        "ellipsis" => .Some("…")
+        "quoteleft" => .Some("‘")
+        "quoteright" => .Some("’")
+        "quotedblleft" => .Some("“")
+        "quotedblright" => .Some("”")
+        "guillemotleft" => .Some("«")
+        "guillemotright" => .Some("»")
+        "guilsinglleft" => .Some("‹")
+        "guilsinglright" => .Some("›")
+        "euro" => .Some("€")
+        "Euro" => .Some("€")
+        "sterling" => .Some("£")
+        "yen" => .Some("¥")
+        "copyright" => .Some("©")
+        "registered" => .Some("®")
+        "trademark" => .Some("™")
+        "section" => .Some("§")
+        "paragraph" => .Some("¶")
+        "degree" => .Some("°")
+        "plusminus" => .Some("±")
+        "multiply" => .Some("×")
+        "divide" => .Some("÷")
+        "zero" => .Some("0")
+        "one" => .Some("1")
+        "two" => .Some("2")
+        "three" => .Some("3")
+        "four" => .Some("4")
+        "five" => .Some("5")
+        "six" => .Some("6")
+        "seven" => .Some("7")
+        "eight" => .Some("8")
+        "nine" => .Some("9")
+        _ => .None
+    }
+}
+
+priv fn parse_hex_u32(s: str) -> Option<u32> {
+    if s.len() == 0 || s.len() > 8 { return .None }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let h = bpdf.deflate.hex_val(s.byte(i))
+        match h {
+            .Some(n) => { acc = (acc << 4) | n.to_u32() }
+            .None => return .None
+        }
+    }
+    .Some(acc)
+}
+
+// ============================================================================
+// ToUnicode CMap parser
+// ============================================================================
+
+priv fn bytes_to_u32_be(bytes: [u8]) -> u32 {
+    let acc: u32 = 0
+    for i in 0..bytes.len() {
+        if i >= 4 { break }
+        acc = (acc << 8) | bytes[i].to_u32()
+    }
+    acc
+}
+
+priv fn decode_cmap_target(bytes: [u8]) -> str {
+    if bytes.len() == 0 { return "" }
+    if bytes.len() == 1 {
+        let s = ""
+        std.text.push_scalar(mut s, bytes[0].to_u32())
+        return s
+    }
+    decode_utf16_be(bytes)
+}
+
+priv fn add_be_offset(base: [u8], delta: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(base.len())
+    out.push_bytes(base)
+    let buf = std.bytes.Bytes.into_vec(move out)
+    let carry: u32 = delta
+    let i: u64 = buf.len()
+    while i > 0 && carry > 0 {
+        i -= 1
+        let sum = buf[i].to_u32() + carry
+        buf[i] = (sum & 0xFF).to_u8()
+        carry = sum >> 8
+    }
+    buf
+}
+
+/// Parses a PDF `/ToUnicode` CMap stream into lookup tables.
+pub fn parse_tounicode_cmap(data: [u8]) -> ToUnicodeCMap {
+    let cmap = ToUnicodeCMap {
+        codespaces: [],
+        bf_char: Map.new(),
+        bf_range: [],
+        two_byte_default: false,
+    }
+    // Extract tokens: hex strings `<...>`, arrays `[...]`, and keywords
+    let i: u64 = 0
+    let mode: u8 = 0 // 0=none, 1=codespace, 2=bfchar, 3=bfrange
+    while i < data.len() {
+        i = bpdf.parser.skip_ws_comments(data, i)
+        if i >= data.len() { break }
+        let b = data[i]
+        if b == '<' {
+            if mode == 1 {
+                let r1 = try bpdf.parser.parse_hex_string(data, i)
+                if r1 is .Ok((lo_b, next1)) {
+                    let p2 = bpdf.parser.skip_ws_comments(data, next1)
+                    if p2 < data.len() && data[p2] == '<' {
+                        let r2 = try bpdf.parser.parse_hex_string(data, p2)
+                        if r2 is .Ok((hi_b, next2)) {
+                            let blen = lo_b.len()
+                            if blen == 2 { cmap.two_byte_default = true }
+                            cmap.codespaces.push(CodeSpace {
+                                low: bytes_to_u32_be(lo_b),
+                                high: bytes_to_u32_be(hi_b),
+                                byte_len: blen,
+                            })
+                            i = next2
+                            continue
+                        }
+                    }
+                    i = next1
+                    continue
+                }
+            } else if mode == 2 {
+                let r1 = try bpdf.parser.parse_hex_string(data, i)
+                if r1 is .Ok((src_b, next1)) {
+                    if src_b.len() == 2 { cmap.two_byte_default = true }
+                    let p2 = bpdf.parser.skip_ws_comments(data, next1)
+                    if p2 < data.len() && data[p2] == '<' {
+                        let r2 = try bpdf.parser.parse_hex_string(data, p2)
+                        if r2 is .Ok((dst_b, next2)) {
+                            let code = bytes_to_u32_be(src_b)
+                            cmap.bf_char.insert(code, decode_cmap_target(dst_b))
+                            i = next2
+                            continue
+                        }
+                    }
+                    i = next1
+                    continue
+                }
+            } else if mode == 3 {
+                let r1 = try bpdf.parser.parse_hex_string(data, i)
+                if r1 is .Ok((lo_b, next1)) {
+                    if lo_b.len() == 2 { cmap.two_byte_default = true }
+                    let p2 = bpdf.parser.skip_ws_comments(data, next1)
+                    if p2 < data.len() && data[p2] == '<' {
+                        let r2 = try bpdf.parser.parse_hex_string(data, p2)
+                        if r2 is .Ok((hi_b, next2)) {
+                            let lo = bytes_to_u32_be(lo_b)
+                            let hi = bytes_to_u32_be(hi_b)
+                            let p3 = bpdf.parser.skip_ws_comments(data, next2)
+                            if p3 < data.len() && data[p3] == '<' {
+                                let r3 = try bpdf.parser.parse_hex_string(data, p3)
+                                if r3 is .Ok((dst_b, next3)) {
+                                    cmap.bf_range.push(BfRange {
+                                        low: lo,
+                                        high: hi,
+                                        base_bytes: dst_b,
+                                        array_targets: [],
+                                    })
+                                    i = next3
+                                    continue
+                                }
+                            } else if p3 < data.len() && data[p3] == '[' {
+                                let targets: Vec<str> = []
+                                let cur = bpdf.parser.skip_ws_comments(data, p3 + 1)
+                                while cur < data.len() && data[cur] != ']' {
+                                    if data[cur] == '<' {
+                                        let rt = try bpdf.parser.parse_hex_string(data, cur)
+                                        if rt is .Ok((tb, ncur)) {
+                                            targets.push(decode_cmap_target(tb))
+                                            cur = bpdf.parser.skip_ws_comments(data, ncur)
+                                            continue
+                                        }
+                                    }
+                                    cur += 1
+                                }
+                                if cur < data.len() && data[cur] == ']' { cur += 1 }
+                                cmap.bf_range.push(BfRange {
+                                    low: lo,
+                                    high: hi,
+                                    base_bytes: [],
+                                    array_targets: targets,
+                                })
+                                i = cur
+                                continue
+                            }
+                            i = next2
+                            continue
+                        }
+                    }
+                    i = next1
+                    continue
+                }
+            }
+            // Skip unmatched hex string
+            let close = data.find_byte(i, data.len(), '>')
+            i = if close < data.len() { close + 1 } else { data.len() }
+            continue
+        }
+        // Read word token
+        let start = i
+        while i < data.len() && !bpdf.parser.is_ws(data[i]) && !bpdf.parser.is_delim(data[i]) {
+            i += 1
+        }
+        if i == start {
+            i += 1
+            continue
+        }
+        let word = std.text.from_utf8_lossy(data[start..i])
+        match word {
+            "begincodespacerange" => { mode = 1 }
+            "endcodespacerange" => { mode = 0 }
+            "beginbfchar" => { mode = 2 }
+            "endbfchar" => { mode = 0 }
+            "beginbfrange" => { mode = 3 }
+            "endbfrange" => { mode = 0 }
+            _ => ()
+        }
+    }
+    cmap
+}
+
+priv fn cmap_lookup(cmap: ToUnicodeCMap, code: u32) -> Option<str> {
+    if cmap.bf_char.get_view(code) is .Some(s) {
+        return .Some(s.to_owned())
+    }
+    for i in 0..cmap.bf_range.len() {
+        let r = cmap.bf_range[i]
+        if code >= r.low && code <= r.high {
+            let offset = code - r.low
+            if r.array_targets.len() > 0 {
+                let idx = offset.to_u64()
+                if idx < r.array_targets.len() {
+                    return .Some(r.array_targets[idx].clone())
+                }
+            } else if r.base_bytes.len() > 0 {
+                let target_b = add_be_offset(r.base_bytes, offset)
+                return .Some(decode_cmap_target(target_b))
+            }
+        }
+    }
+    .None
+}
+
+priv fn cmap_code_len(cmap: ToUnicodeCMap, raw: [u8], pos: u64) -> u64 {
+    if cmap.codespaces.len() > 0 {
+        for i in 0..cmap.codespaces.len() {
+            let cs = cmap.codespaces[i]
+            if pos + cs.byte_len <= raw.len() {
+                let code = bytes_to_u32_be(raw[pos..(pos + cs.byte_len)])
+                if code >= cs.low && code <= cs.high {
+                    return cs.byte_len
+                }
+            }
+        }
+    }
+    if cmap.two_byte_default && pos + 2 <= raw.len() {
+        2
+    } else {
+        1
+    }
+}
+
+/// Decodes raw PDF string bytes using the currently active font's encoding / ToUnicode CMap.
+pub fn decode_with_font(raw: [u8], font_opt: Option<view FontInfo>) -> str {
+    if raw.len() == 0 { return "" }
+    let .Some(font) = font_opt else {
+        return decode_pdf_text_string(raw)
+    }
+    if font.to_unicode is .Some(cmap) {
+        let out = ""
+        let pos: u64 = 0
+        while pos < raw.len() {
+            let clen = cmap_code_len(cmap, raw, pos)
+            let take = if pos + clen <= raw.len() { clen } else { raw.len() - pos }
+            let code = bytes_to_u32_be(raw[pos..(pos + take)])
+            if cmap_lookup(cmap, code) is .Some(mapped) {
+                out.push(mapped)
+            } else if take == 1 {
+                out.push(decode_single_byte(raw[pos], font))
+            } else if take == 2 {
+                // Fallback for unmapped 2-byte Identity codes
+                if code >= 0x20 && code <= 0xD7FF {
+                    std.text.push_scalar(mut out, code)
+                }
+            }
+            pos += take
+        }
+        return out
+    }
+    if font.is_two_byte && raw.len() >= 2 && (raw.len() % 2 == 0) {
+        return decode_utf16_be(raw)
+    }
+    let out = ""
+    for i in 0..raw.len() {
+        out.push(decode_single_byte(raw[i], font))
+    }
+    out
+}
+
+priv fn decode_single_byte(b: u8, font: FontInfo) -> str {
+    if font.differences.get_view(b.to_u64()) is .Some(gname) {
+        if glyph_name_to_str(gname.to_owned()) is .Some(s) {
+            return s
+        }
+    }
+    let cp: u32 = match font.encoding {
+        .WinAnsi => winansi_char(b)
+        .PDFDoc => pdfdoc_char(b)
+        .MacRoman => macroman_char(b)
+        .Identity => b.to_u32()
+    }
+    let s = ""
+    std.text.push_scalar(mut s, cp)
+    s
+}
+
+// ============================================================================
+// Font Dictionary Loading
+// ============================================================================
+
+priv fn is_bold_font_name(name: str) -> bool {
+    let lower = name.lower()
+    lower.contains("bold") || lower.contains("heavy") || lower.contains("black")
+        || lower.contains("-bd") || lower.contains("medi") || lower.contains("semibold")
+}
+
+priv fn parse_differences(arr: [bpdf.parser.PdfValue]) -> Map<u64, str> {
+    let diffs: Map<u64, str> = Map.new()
+    let cur_code: u64 = 0
+    for item in arr {
+        match item {
+            .Int(n) if n >= 0 => { cur_code = n.to_u64() }
+            .Name(gname) => {
+                if cur_code <= 255 {
+                    diffs.insert(cur_code, gname.clone())
+                }
+                cur_code += 1
+            }
+            _ => ()
+        }
+    }
+    diffs
+}
+
+/// Loads all `/Font` resources declared in a page's `/Resources` dictionary.
+pub fn load_page_fonts(
+    data: [u8],
+    resources: [bpdf.parser.DictEntry],
+    mut doc: bpdf.parser.PdfDoc,
+) -> Map<str, FontInfo> {
+    let fonts: Map<str, FontInfo> = Map.new()
+    let fraw_opt = bpdf.parser.dict_get_cloned(resources, "Font")
+    let .Some(fraw) = fraw_opt else { return fonts }
+    let fres = try bpdf.parser.deref(data, fraw, mut doc)
+    let .Ok(.Dict(fdict)) = fres else { return fonts }
+    for entry in fdict {
+        let ores = try bpdf.parser.deref(data, entry.value.clone(), mut doc)
+        let .Ok(.Dict(d)) = ores else { continue }
+        let base_font = bpdf.parser.dict_get_name(d, "BaseFont") ?? ""
+        let encoding = BaseEncoding.WinAnsi
+        let diffs: Map<u64, str> = Map.new()
+        let is_two_byte = false
+        if bpdf.parser.dict_get_cloned(d, "Encoding") is .Some(eraw) {
+            let eres = try bpdf.parser.deref(data, eraw, mut doc)
+            if eres is .Ok(ev) {
+                match ev {
+                    .Name(en) => {
+                        if en == "MacRomanEncoding" {
+                            encoding = .MacRoman
+                        } else if en == "PDFDocEncoding" {
+                            encoding = .PDFDoc
+                        } else if en == "Identity-H" || en == "Identity-V" {
+                            encoding = .Identity
+                            is_two_byte = true
+                        } else {
+                            encoding = .WinAnsi
+                        }
+                    }
+                    .Dict(ed) => {
+                        if bpdf.parser.dict_get_name(ed, "BaseEncoding") is .Some(be) {
+                            if be == "MacRomanEncoding" {
+                                encoding = .MacRoman
+                            } else if be == "PDFDocEncoding" {
+                                encoding = .PDFDoc
+                            } else {
+                                encoding = .WinAnsi
+                            }
+                        }
+                        if bpdf.parser.dict_get_cloned(ed, "Differences") is .Some(diff_raw) {
+                            let dres = try bpdf.parser.deref(data, diff_raw, mut doc)
+                            if dres is .Ok(.Array(darr)) {
+                                diffs = parse_differences(darr)
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let to_unicode: Option<ToUnicodeCMap> = .None
+        if bpdf.parser.dict_get_cloned(d, "ToUnicode") is .Some(tu_raw) {
+            let tures = try bpdf.parser.deref(data, tu_raw, mut doc)
+            if tures is .Ok(.Stream { dict: tdict, data_start, data_len }) {
+                let decoded_res = try bpdf.parser.decode_stream_bytes(data, tdict, data_start, data_len, mut doc)
+                if decoded_res is .Ok(tu_bytes) {
+                    let cmap = parse_tounicode_cmap(tu_bytes)
+                    if cmap.two_byte_default { is_two_byte = true }
+                    to_unicode = .Some(cmap)
+                }
+            }
+        }
+        let first_char: u64 = (bpdf.parser.dict_get_i64(d, "FirstChar") ?? 0).to_u64()
+        let widths: Vec<f64> = []
+        if bpdf.parser.dict_get_cloned(d, "Widths") is .Some(w_raw) {
+            let w_res = try bpdf.parser.deref(data, w_raw, mut doc)
+            if w_res is .Ok(.Array(w_arr)) {
+                for wi in w_arr {
+                    widths.push(wi.as_f64() ?? 0.0)
+                }
+            }
+        }
+        let missing_width: f64 = 500.0
+        if bpdf.parser.dict_get_cloned(d, "FontDescriptor") is .Some(fd_raw) {
+            let fd_res = try bpdf.parser.deref(data, fd_raw, mut doc)
+            if fd_res is .Ok(.Dict(fd_dict)) {
+                if bpdf.parser.dict_find_view(fd_dict, "MissingWidth") is .Some(mw) {
+                    if mw.as_f64() is .Some(v) && v > 0.0 {
+                        missing_width = v
+                    }
+                } else if bpdf.parser.dict_find_view(fd_dict, "AvgWidth") is .Some(aw) {
+                    if aw.as_f64() is .Some(v) && v > 0.0 {
+                        missing_width = v
+                    }
+                }
+            }
+        }
+        fonts.insert(entry.key.clone(), FontInfo {
+            base_font: base_font.clone(),
+            is_bold: is_bold_font_name(base_font),
+            encoding,
+            differences: diffs,
+            to_unicode,
+            is_two_byte,
+            first_char,
+            widths,
+            missing_width,
+        })
+    }
+    fonts
+}
+
+// ============================================================================
+// Affine Matrix Math (2D 3x3 row-major `[a, b, c, d, e, f]`)
+// ============================================================================
+
+@derive(Copy)
+pub struct Matrix {
+    pub a: f64
+    pub b: f64
+    pub c: f64
+    pub d: f64
+    pub e: f64
+    pub f: f64
+}
+
+priv fn matrix_identity() -> Matrix {
+    Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+/// Computes `m1 * m2` in PDF row-vector convention.
+priv fn matrix_mul(m1: Matrix, m2: Matrix) -> Matrix {
+    Matrix {
+        a: m1.a * m2.a + m1.b * m2.c,
+        b: m1.a * m2.b + m1.b * m2.d,
+        c: m1.c * m2.a + m1.d * m2.c,
+        d: m1.c * m2.b + m1.d * m2.d,
+        e: m1.e * m2.a + m1.f * m2.c + m2.e,
+        f: m1.e * m2.b + m1.f * m2.d + m2.f,
+    }
+}
+
+priv fn abs_f64(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+priv fn matrix_scale_y(m: Matrix) -> f64 {
+    // Vertical scale magnitude (approximate hypotenuse via max + 0.4 * min or direct sqrt)
+    let ax = abs_f64(m.c)
+    let ay = abs_f64(m.d)
+    std.f64.sqrt(ax * ax + ay * ay)
+}
+
+// ============================================================================
+// Content Stream Tokenizer & Interpreter
+// ============================================================================
+
+enum CsToken {
+    Num(f64)
+    Name(str)
+    Str(Vec<u8>)
+    Array(Vec<CsToken>)
+    Op(str)
+}
+
+priv fn skip_inline_image(data: [u8], pos: u64) -> u64 {
+    // Advance past `ID` and binary payload until `\nEI` / ` EI`
+    let id_pos = data.find(pos, data.len(), b"ID")
+    if id_pos >= data.len() { return data.len() }
+    let i = id_pos + 2
+    while i + 2 < data.len() {
+        if bpdf.parser.is_ws(data[i]) && data[i + 1] == 'E' && data[i + 2] == 'I' {
+            if i + 3 >= data.len() || bpdf.parser.is_ws(data[i + 3]) || bpdf.parser.is_delim(data[i + 3]) {
+                return i + 3
+            }
+        }
+        i += 1
+    }
+    data.len()
+}
+
+priv fn parse_cs_token(data: [u8], pos: u64) -> Option<(CsToken, u64)> {
+    let i = bpdf.parser.skip_ws_comments(data, pos)
+    if i >= data.len() { return .None }
+    let b = data[i]
+    if b == '(' {
+        let r = try bpdf.parser.parse_literal_string(data, i)
+        if r is .Ok((bytes, next)) {
+            return .Some((.Str(bytes), next))
+        }
+        return .Some((.Str([]), i + 1))
+    }
+    if b == '<' {
+        if i + 1 < data.len() && data[i + 1] == '<' {
+            // Skip inline dictionary (e.g. BDC / Marked content properties)
+            let d = try bpdf.parser.parse_dict(data, i, 0)
+            if d is .Ok((_, next)) {
+                return .Some((.Name("_dict"), next))
+            }
+            return .Some((.Name("_dict"), i + 2))
+        }
+        let r = try bpdf.parser.parse_hex_string(data, i)
+        if r is .Ok((bytes, next)) {
+            return .Some((.Str(bytes), next))
+        }
+        return .Some((.Str([]), i + 1))
+    }
+    if b == '/' {
+        let r = try bpdf.parser.parse_name(data, i)
+        if r is .Ok((name, next)) {
+            return .Some((.Name(name), next))
+        }
+        return .Some((.Name(""), i + 1))
+    }
+    if b == '[' {
+        let items: Vec<CsToken> = []
+        let cur = bpdf.parser.skip_ws_comments(data, i + 1)
+        while cur < data.len() && data[cur] != ']' {
+            let tok_opt = parse_cs_token(data, cur)
+            let .Some((tok, next)) = tok_opt else { break }
+            items.push(move tok)
+            cur = bpdf.parser.skip_ws_comments(data, next)
+        }
+        if cur < data.len() && data[cur] == ']' { cur += 1 }
+        return .Some((.Array(items), cur))
+    }
+    if bpdf.parser.is_digit(b) || b == '-' || b == '+' || b == '.' {
+        let r = try bpdf.parser.parse_number(data, i)
+        if r is .Ok((val, next)) {
+            let f = val.as_f64() ?? 0.0
+            return .Some((.Num(f), next))
+        }
+    }
+    // Operator word (may include `'`, `"`, `*`)
+    let start = i
+    while i < data.len() && !bpdf.parser.is_ws(data[i]) && !bpdf.parser.is_delim(data[i]) {
+        i += 1
+    }
+    if i == start {
+        return .Some((.Op(""), i + 1))
+    }
+    let op = std.text.from_utf8_lossy(data[start..i])
+    .Some((.Op(op), i))
+}
+
+struct GState {
+    ctm: Matrix
+    font_size: f64
+    leading: f64
+    char_space: f64
+    word_space: f64
+    h_scale: f64
+}
+
+priv fn estimate_advance(text: str, font_size: f64, h_scale: f64) -> f64 {
+    let chars: f64 = 0.0
+    for c in text.chars() {
+        if c == ' ' || c == 'i' || c == 'l' || c == 'I' || c == '.' || c == ',' || c == ':' || c == ';' {
+            chars += 0.30
+        } else if c == 'm' || c == 'w' || c == 'M' || c == 'W' {
+            chars += 0.80
+        } else {
+            chars += 0.52
+        }
+    }
+    chars * font_size * (h_scale / 100.0)
+}
+
+priv fn pop_num(ops: [CsToken], idx_from_end: u64) -> f64 {
+    if ops.len() < idx_from_end { return 0.0 }
+    let idx = ops.len() - idx_from_end
+    match ops[idx] {
+        .Num(n) => n
+        _ => 0.0
+    }
+}
+
+priv fn measure_advance(
+    raw: [u8],
+    font_opt: Option<view FontInfo>,
+    decoded: str,
+    font_size: f64,
+    h_scale: f64,
+) -> f64 {
+    if font_opt is .Some(font) && font.widths.len() > 0 && !font.is_two_byte {
+        let sum: f64 = 0.0
+        for i in 0..raw.len() {
+            let code = raw[i].to_u64()
+            if code >= font.first_char {
+                let idx = code - font.first_char
+                if idx < font.widths.len() && font.widths[idx] > 0.0 {
+                    sum += font.widths[idx] / 1000.0
+                    continue
+                }
+            }
+            sum += font.missing_width / 1000.0
+        }
+        return sum * font_size * (h_scale / 100.0)
+    }
+    estimate_advance(decoded, font_size, h_scale)
+}
+
+priv fn emit_text(
+    raw: [u8],
+    font_name: str,
+    fonts: Map<str, FontInfo>,
+    tm: Matrix,
+    ctm: Matrix,
+    font_size: f64,
+    h_scale: f64,
+    mut out: Vec<TextSpan>,
+) -> f64 {
+    let font_opt: Option<view FontInfo> = fonts.get_view(font_name)
+    let decoded = decode_with_font(raw, font_opt)
+    let eff = matrix_mul(tm, ctm)
+    let eff_size = font_size * matrix_scale_y(eff)
+    if eff_size < 0.5 { eff_size = font_size }
+    let adv = measure_advance(raw, font_opt, decoded, font_size, h_scale)
+    if decoded.len() > 0 {
+        let is_bold = match font_opt {
+            .Some(f) => f.is_bold
+            .None => false
+        }
+        out.push(TextSpan {
+            x: eff.e,
+            y: eff.f,
+            end_x: eff.e + adv * abs_f64(eff.a),
+            font_size: eff_size,
+            is_bold,
+            text: decoded,
+        })
+    }
+    adv
+}
+
+priv fn extract_stream_rec(
+    pdf_data: [u8],
+    stream_bytes: [u8],
+    resources: [bpdf.parser.DictEntry],
+    fonts: Map<str, FontInfo>,
+    initial_ctm: Matrix,
+    mut doc: bpdf.parser.PdfDoc,
+    mut out: Vec<TextSpan>,
+    depth: u64,
+) {
+    if depth > 8 { return }
+    let gstack: Vec<GState> = []
+    let font_stack: Vec<str> = []
+    let cur_font: str = ""
+    let gs = GState {
+        ctm: initial_ctm,
+        font_size: 12.0,
+        leading: 0.0,
+        char_space: 0.0,
+        word_space: 0.0,
+        h_scale: 100.0,
+    }
+    let tm = matrix_identity()
+    let tlm = matrix_identity()
+    let operands: Vec<CsToken> = []
+    let pos: u64 = 0
+    while pos < stream_bytes.len() {
+        let tok_opt = parse_cs_token(stream_bytes, pos)
+        let .Some((tok, next)) = tok_opt else { break }
+        pos = next
+        if tok is .Op(op) {
+            match op {
+                "BI" => {
+                    pos = skip_inline_image(stream_bytes, pos)
+                }
+                "q" => {
+                    gstack.push(gs.clone())
+                    font_stack.push(cur_font.clone())
+                }
+                "Q" => {
+                    if (try gstack.pop()).ok() is .Some(prev) {
+                        gs = prev
+                    }
+                    if (try font_stack.pop()).ok() is .Some(pf) {
+                        cur_font = pf
+                    }
+                }
+                "cm" => {
+                    if operands.len() >= 6 {
+                        let m = Matrix {
+                            a: pop_num(operands, 6),
+                            b: pop_num(operands, 5),
+                            c: pop_num(operands, 4),
+                            d: pop_num(operands, 3),
+                            e: pop_num(operands, 2),
+                            f: pop_num(operands, 1),
+                        }
+                        gs.ctm = matrix_mul(m, gs.ctm)
+                    }
+                }
+                "BT" => {
+                    tm = matrix_identity()
+                    tlm = matrix_identity()
+                }
+                "ET" => ()
+                "Tf" => {
+                    if operands.len() >= 2 {
+                        if operands[operands.len() - 2] is .Name(fn_name) {
+                            cur_font = fn_name.clone()
+                        }
+                        let sz = pop_num(operands, 1)
+                        if sz != 0.0 {
+                            gs.font_size = abs_f64(sz)
+                        }
+                    }
+                }
+                "TL" => {
+                    if operands.len() >= 1 { gs.leading = pop_num(operands, 1) }
+                }
+                "Tc" => {
+                    if operands.len() >= 1 { gs.char_space = pop_num(operands, 1) }
+                }
+                "Tw" => {
+                    if operands.len() >= 1 { gs.word_space = pop_num(operands, 1) }
+                }
+                "Tz" => {
+                    if operands.len() >= 1 { gs.h_scale = pop_num(operands, 1) }
+                }
+                "Tm" => {
+                    if operands.len() >= 6 {
+                        let m = Matrix {
+                            a: pop_num(operands, 6),
+                            b: pop_num(operands, 5),
+                            c: pop_num(operands, 4),
+                            d: pop_num(operands, 3),
+                            e: pop_num(operands, 2),
+                            f: pop_num(operands, 1),
+                        }
+                        tm = m
+                        tlm = m
+                    }
+                }
+                "Td" => {
+                    if operands.len() >= 2 {
+                        let tx = pop_num(operands, 2)
+                        let ty = pop_num(operands, 1)
+                        let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+                        tlm = matrix_mul(trans, tlm)
+                        tm = tlm
+                    }
+                }
+                "TD" => {
+                    if operands.len() >= 2 {
+                        let tx = pop_num(operands, 2)
+                        let ty = pop_num(operands, 1)
+                        gs.leading = -ty
+                        let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: tx, f: ty }
+                        tlm = matrix_mul(trans, tlm)
+                        tm = tlm
+                    }
+                }
+                "T*" => {
+                    let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.leading }
+                    tlm = matrix_mul(trans, tlm)
+                    tm = tlm
+                }
+                "Tj" => {
+                    if operands.len() >= 1 {
+                        if operands[operands.len() - 1] is .Str(raw) {
+                            let adv = emit_text(raw, cur_font, fonts, tm, gs.ctm, gs.font_size, gs.h_scale, mut out)
+                            let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+                            tm = matrix_mul(trans, tm)
+                        }
+                    }
+                }
+                "'" => {
+                    let trans_ln = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.leading }
+                    tlm = matrix_mul(trans_ln, tlm)
+                    tm = tlm
+                    if operands.len() >= 1 {
+                        if operands[operands.len() - 1] is .Str(raw) {
+                            let adv = emit_text(raw, cur_font, fonts, tm, gs.ctm, gs.font_size, gs.h_scale, mut out)
+                            let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+                            tm = matrix_mul(trans, tm)
+                        }
+                    }
+                }
+                "\"" => {
+                    if operands.len() >= 3 {
+                        gs.word_space = pop_num(operands, 3)
+                        gs.char_space = pop_num(operands, 2)
+                        let trans_ln = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: -gs.leading }
+                        tlm = matrix_mul(trans_ln, tlm)
+                        tm = tlm
+                        if operands[operands.len() - 1] is .Str(raw) {
+                            let adv = emit_text(raw, cur_font, fonts, tm, gs.ctm, gs.font_size, gs.h_scale, mut out)
+                            let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: adv, f: 0.0 }
+                            tm = matrix_mul(trans, tm)
+                        }
+                    }
+                }
+                "TJ" => {
+                    if operands.len() >= 1 {
+                        if operands[operands.len() - 1] is .Array(items) {
+                            // Accumulate contiguous pieces into a single span unless a large kerning gap creates a word space
+                            let font_opt: Option<view FontInfo> = fonts.get_view(cur_font)
+                            let eff = matrix_mul(tm, gs.ctm)
+                            let eff_size = gs.font_size * matrix_scale_y(eff)
+                            if eff_size < 0.5 { eff_size = gs.font_size }
+                            let buf = ""
+                            let start_x = eff.e
+                            let total_adv: f64 = 0.0
+                            for item in items {
+                                match item {
+                                    .Str(raw) => {
+                                        let piece = decode_with_font(raw, font_opt)
+                                        let piece_adv = measure_advance(raw, font_opt, piece, gs.font_size, gs.h_scale)
+                                        buf.push(piece)
+                                        total_adv += piece_adv
+                                    }
+                                    .Num(adj) => {
+                                        let shift = -(adj / 1000.0) * gs.font_size * (gs.h_scale / 100.0)
+                                        total_adv += shift
+                                        // Negative adjustment > 140 thousandths of em indicates a word space
+                                        if adj < -140.0 && buf.len() > 0 && !buf.ends_with(" ") {
+                                            buf.push(" ")
+                                        }
+                                    }
+                                    _ => ()
+                                }
+                            }
+                            if buf.len() > 0 {
+                                let is_bold = match font_opt {
+                                    .Some(f) => f.is_bold
+                                    .None => false
+                                }
+                                out.push(TextSpan {
+                                    x: start_x,
+                                    y: eff.f,
+                                    end_x: start_x + total_adv * abs_f64(eff.a),
+                                    font_size: eff_size,
+                                    is_bold,
+                                    text: buf,
+                                })
+                            }
+                            let trans = Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: total_adv, f: 0.0 }
+                            tm = matrix_mul(trans, tm)
+                        }
+                    }
+                }
+                "Do" => {
+                    if operands.len() >= 1 {
+                        if operands[operands.len() - 1] is .Name(xname) {
+                            let xo_opt = bpdf.parser.dict_get_cloned(resources, "XObject")
+                            if xo_opt is .Some(xo_raw) {
+                                let xo_res = try bpdf.parser.deref(pdf_data, xo_raw, mut doc)
+                                if xo_res is .Ok(.Dict(xo_dict)) {
+                                    if bpdf.parser.dict_get_cloned(xo_dict, xname) is .Some(x_raw) {
+                                        let x_res = try bpdf.parser.deref(pdf_data, x_raw, mut doc)
+                                        if x_res is .Ok(.Stream { dict: xdict, data_start, data_len }) {
+                                            if bpdf.parser.dict_get_name(xdict, "Subtype") is .Some(st) && st == "Form" {
+                                                let f_bytes_res = try bpdf.parser.decode_stream_bytes(pdf_data, xdict, data_start, data_len, mut doc)
+                                                if f_bytes_res is .Ok(f_bytes) {
+                                                    let fm = matrix_identity()
+                                                    if bpdf.parser.dict_find_view(xdict, "Matrix") is .Some(mv) {
+                                                        if mv is .Array(marr) && marr.len() >= 6 {
+                                                            fm = Matrix {
+                                                                a: marr[0].as_f64() ?? 1.0,
+                                                                b: marr[1].as_f64() ?? 0.0,
+                                                                c: marr[2].as_f64() ?? 0.0,
+                                                                d: marr[3].as_f64() ?? 1.0,
+                                                                e: marr[4].as_f64() ?? 0.0,
+                                                                f: marr[5].as_f64() ?? 0.0,
+                                                            }
+                                                        }
+                                                    }
+                                                    let child_res: Vec<bpdf.parser.DictEntry> = []
+                                                    if bpdf.parser.dict_get_cloned(xdict, "Resources") is .Some(cr_raw) {
+                                                        let cr_res = try bpdf.parser.deref(pdf_data, cr_raw, mut doc)
+                                                        if cr_res is .Ok(.Dict(cd)) {
+                                                            child_res = cd
+                                                        }
+                                                    }
+                                                    if child_res.len() > 0 {
+                                                        let child_fonts = load_page_fonts(pdf_data, child_res, mut doc)
+                                                        extract_stream_rec(
+                                                            pdf_data,
+                                                            f_bytes,
+                                                            child_res.view_of(),
+                                                            child_fonts,
+                                                            matrix_mul(fm, gs.ctm),
+                                                            mut doc,
+                                                            mut out,
+                                                            depth + 1,
+                                                        )
+                                                    } else {
+                                                        extract_stream_rec(
+                                                            pdf_data,
+                                                            f_bytes,
+                                                            resources,
+                                                            fonts,
+                                                            matrix_mul(fm, gs.ctm),
+                                                            mut doc,
+                                                            mut out,
+                                                            depth + 1,
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => ()
+            }
+            operands.clear()
+        } else {
+            operands.push(move tok)
+        }
+    }
+}
+
+/// Extracts positioned text spans from a single PDF page.
+pub fn extract_page_spans(
+    pdf_data: [u8],
+    page: bpdf.parser.PageInfo,
+    content_bytes: [u8],
+    mut doc: bpdf.parser.PdfDoc,
+) -> PageSpans {
+    let fonts = load_page_fonts(pdf_data, page.resources, mut doc)
+    let spans: Vec<TextSpan> = []
+    extract_stream_rec(
+        pdf_data,
+        content_bytes,
+        page.resources,
+        fonts,
+        matrix_identity(),
+        mut doc,
+        mut spans,
+        0,
+    )
+    PageSpans {
+        page_num: page.page_num,
+        width: page.width,
+        height: page.height,
+        spans,
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+test "decode_utf16_be decodes Turkish characters" {
+    // "ğşçı" in UTF-16BE: 011F 015F 00E7 0131
+    let raw: [u8; 10] = [0xFE, 0xFF, 0x01, 0x1F, 0x01, 0x5F, 0x00, 0xE7, 0x01, 0x31]
+    assert decode_pdf_text_string(raw) == "ğşçı"
+}
+
+test "decode_pdfdoc maps bullets and Turkish dotless i" {
+    let raw: [u8; 3] = [0x80, ' ', 0x9A]
+    assert decode_pdf_text_string(raw) == "• ı"
+}
+
+test "parse_tounicode_cmap handles bfchar and bfrange" {
+    let cmap_src = "/CIDInit /ProcSet findresource begin\n1 begincodespacerange\n<0001> <FFFF>\nendcodespacerange\n2 beginbfchar\n<0001> <011F>\n<0002> <00660069>\nendbfchar\n1 beginbfrange\n<0010> <0012> <0041>\nendbfrange\nendcmap"
+    let cmap = parse_tounicode_cmap(cmap_src)
+    assert cmap_lookup(cmap, 0x0001) == .Some("ğ")
+    assert cmap_lookup(cmap, 0x0002) == .Some("fi")
+    assert cmap_lookup(cmap, 0x0010) == .Some("A")
+    assert cmap_lookup(cmap, 0x0012) == .Some("C")
+}
+
+test "extract_page_spans interprets BT/ET, Tf, Tm, Td, Tj, TJ" {
+    let content = "BT /F1 24 Tf 1 0 0 1 72 720 Tm (Title) Tj /F1 12 Tf 0 -30 Td [(Hello) -250 (World)] TJ 0 -14 Td (Next line) ' ET"
+    let doc = bpdf.parser.PdfDoc {
+        version: "1.4",
+        xref: Map.new(),
+        root_obj: 0,
+        info_obj: .None,
+        encrypted: false,
+        objstm_cache: Map.new(),
+    }
+    let page = bpdf.parser.PageInfo {
+        page_num: 1,
+        obj_num: 3,
+        dict: [],
+        resources: [],
+        width: 612.0,
+        height: 792.0,
+    }
+    let ps = extract_page_spans("", page, content, mut doc)
+    assert ps.spans.len() == 3
+    assert ps.spans[0].text == "Title"
+    assert ps.spans[0].font_size == 24.0
+    assert ps.spans[1].text == "Hello World"
+    assert ps.spans[1].font_size == 12.0
+    assert ps.spans[2].text == "Next line"
+}

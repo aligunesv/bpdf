@@ -1,0 +1,372 @@
+namespace bpdf.deflate
+
+/// Default maximum decompressed stream size (64 MiB) to guard against zip bombs.
+pub const DEFAULT_MAX_OUT: u64 = 67_108_864
+
+/// Default maximum DEFLATE block count.
+pub const DEFAULT_MAX_BLOCKS: u64 = 262_144
+
+/// Error returned by FlateDecode / predictor decoding.
+@derive(Eq, Show)
+pub enum InflateError {
+    Malformed { msg: str }
+    Truncated
+    OutputTooLarge
+    ChecksumMismatch
+    BlockLimit
+    UnsupportedDictionary
+    UnsupportedPredictor { predictor: u64 }
+}
+
+pub fn InflateError.message(e: InflateError) -> str {
+    match e {
+        .Malformed { msg } => "malformed flate stream: $msg"
+        .Truncated => "truncated flate stream"
+        .OutputTooLarge => "decompressed stream exceeds size limit"
+        .ChecksumMismatch => "flate checksum mismatch"
+        .BlockLimit => "flate stream exceeded block limit"
+        .UnsupportedDictionary => "flate preset dictionary is not supported"
+        .UnsupportedPredictor { predictor } => "unsupported predictor: $predictor"
+    }
+}
+
+priv fn map_std_error(e: std.compress.deflate.Error) -> InflateError {
+    match e {
+        .Malformed => .Malformed { msg: "invalid zlib/deflate data" }
+        .Truncated => .Truncated
+        .OutputTooLarge => .OutputTooLarge
+        .ChecksumMismatch => .ChecksumMismatch
+        .BlockLimit => .BlockLimit
+        .UnsupportedDictionary => .UnsupportedDictionary
+    }
+}
+
+/// Decompresses a PDF `/FlateDecode` stream (RFC 1950 zlib, with raw RFC 1951 fallback
+/// for headerless PDF streams produced by some non-conforming writers).
+pub fn inflate_flate(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } {
+    if data.len() == 0 {
+        return []
+    }
+    let hint: u64 = if data.len() < max_out / 4 {
+        data.len() * 4
+    } else {
+        max_out
+    }
+    let opts = std.compress.deflate.Options {
+        max_out,
+        max_blocks: DEFAULT_MAX_BLOCKS,
+        size_hint: hint,
+    }
+    let zlib_res = try std.compress.deflate.inflate_zlib(data, opts)
+    match zlib_res {
+        .Ok(out) => out
+        .Err(err) => {
+            if err is .OutputTooLarge | .BlockLimit | .UnsupportedDictionary {
+                fail map_std_error(err)
+            }
+            // Some PDF generators emit raw DEFLATE without the 2-byte zlib header
+            // or with trailing whitespace/bytes that trigger ChecksumMismatch.
+            let raw_res = try std.compress.deflate.inflate_raw(data, max_out)
+            match raw_res {
+                .Ok(out) => out
+                .Err(_) => {
+                    // Try trimming trailing CR/LF/spaces once for zlib streams
+                    let trimmed_end = trim_trailing_ws(data)
+                    if trimmed_end < data.len() && trimmed_end > 0 {
+                        let retry_res = try std.compress.deflate.inflate_zlib(data[..trimmed_end], opts)
+                        match retry_res {
+                            .Ok(out) => return out
+                            .Err(_) => ()
+                        }
+                    }
+                    // Last chance: tolerate zlib Adler-32 mismatch if header looks like zlib
+                    if err is .ChecksumMismatch && data.len() > 6 && looks_like_zlib(data) {
+                        let raw_inner = try std.compress.deflate.inflate_raw(data[2..(data.len() - 4)], max_out)
+                        match raw_inner {
+                            .Ok(out) => return out
+                            .Err(_) => ()
+                        }
+                    }
+                    fail map_std_error(err)
+                }
+            }
+        }
+    }
+}
+
+priv fn trim_trailing_ws(data: [u8]) -> u64 {
+    loop (end: u64 = data.len()) {
+        if end == 0 { break 0 }
+        let b = data[end - 1]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            continue(end - 1)
+        }
+        break end
+    }
+}
+
+priv fn looks_like_zlib(data: [u8]) -> bool {
+    if data.len() < 2 { return false }
+    let cmf: u32 = data[0].to_u32()
+    let flg: u32 = data[1].to_u32()
+    if (cmf & 0x0F) != 8 { return false }
+    if (cmf >> 4) > 7 { return false }
+    if (flg & 0x20) != 0 { return false }
+    ((cmf << 8) | flg) % 31 == 0
+}
+
+@overflow(wrap)
+priv fn paeth(a: u8, b: u8, c: u8) -> u8 {
+    let ai: i32 = a.to_i32()
+    let bi: i32 = b.to_i32()
+    let ci: i32 = c.to_i32()
+    let p: i32 = ai + bi - ci
+    let pa: i32 = if p >= ai { p - ai } else { ai - p }
+    let pb: i32 = if p >= bi { p - bi } else { bi - p }
+    let pc: i32 = if p >= ci { p - ci } else { ci - p }
+    if pa <= pb && pa <= pc {
+        a
+    } else if pb <= pc {
+        b
+    } else {
+        c
+    }
+}
+
+@overflow(wrap)
+priv fn wrapping_add_u8(a: u8, b: u8) -> u8 {
+    a + b
+}
+
+/// Applies PDF FlateDecode `/DecodeParms` predictor (1=None, 2=TIFF, 10-15=PNG).
+pub fn apply_predictor(
+    data: [u8],
+    predictor: u64,
+    columns: u64,
+    colors: u64,
+    bpc: u64,
+) -> Vec<u8> fails { InflateError } {
+    if predictor <= 1 || data.len() == 0 {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        let b = out
+        b.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move b)
+    }
+    let cols: u64 = if columns == 0 { 1 } else { columns }
+    let col_count: u64 = if colors == 0 { 1 } else { colors }
+    let bits: u64 = if bpc == 0 { 8 } else { bpc }
+    let bpp: u64 = (col_count * bits + 7) / 8
+    let row_bytes: u64 = (cols * col_count * bits + 7) / 8
+    if row_bytes == 0 || bpp == 0 {
+        fail .Malformed { msg: "invalid predictor dimensions" }
+    }
+
+    if predictor == 2 {
+        // TIFF Predictor 2 (horizontal differencing, 8-bit samples)
+        if bits != 8 {
+            fail .UnsupportedPredictor { predictor }
+        }
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        let res = std.bytes.Bytes.into_vec(move out)
+        let n_rows = res.len() / row_bytes
+        for r in 0..n_rows {
+            let row_start = r * row_bytes
+            for c in bpp..row_bytes {
+                let idx = row_start + c
+                let prev = res[idx - bpp]
+                res[idx] = wrapping_add_u8(res[idx], prev)
+            }
+        }
+        return res
+    }
+
+    if predictor >= 10 && predictor <= 15 {
+        // PNG predictors: each row starts with 1 filter byte + row_bytes payload
+        let stride = row_bytes + 1
+        let n_rows = (data.len() + stride - 1) / stride
+        let out = std.bytes.Bytes.with_capacity(n_rows * row_bytes)
+        let prev_row: Vec<u8> = Vec.filled(row_bytes, 0)
+        for r in 0..n_rows {
+            let src_start = r * stride
+            if src_start >= data.len() { break }
+            let filter = data[src_start]
+            let avail = data.len() - (src_start + 1)
+            let take = if avail < row_bytes { avail } else { row_bytes }
+            let cur_row: Vec<u8> = Vec.filled(row_bytes, 0)
+            for i in 0..take {
+                let raw = data[src_start + 1 + i]
+                let left: u8 = if i >= bpp { cur_row[i - bpp] } else { 0 }
+                let up: u8 = prev_row[i]
+                let up_left: u8 = if i >= bpp { prev_row[i - bpp] } else { 0 }
+                let val: u8 = match filter {
+                    0 => raw
+                    1 => wrapping_add_u8(raw, left)
+                    2 => wrapping_add_u8(raw, up)
+                    3 => {
+                        let avg = ((left.to_u32() + up.to_u32()) / 2).to_u8()
+                        wrapping_add_u8(raw, avg)
+                    }
+                    4 => wrapping_add_u8(raw, paeth(left, up, up_left))
+                    _ => fail .Malformed { msg: "invalid PNG predictor filter byte" }
+                }
+                cur_row[i] = val
+            }
+            out.push_bytes(cur_row[..take])
+            for i in 0..row_bytes {
+                prev_row[i] = cur_row[i]
+            }
+        }
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    fail .UnsupportedPredictor { predictor }
+}
+
+/// Decodes `/ASCIIHexDecode` data (stops at `>`).
+pub fn decode_ascii_hex(data: [u8]) -> Vec<u8> fails { InflateError } {
+    let out = std.bytes.Bytes.with_capacity(data.len() / 2)
+    loop (i: u64 = 0, high: Option<u8> = .None) {
+        if i >= data.len() {
+            if high is .Some(h) {
+                out.push_byte(h << 4)
+            }
+            break
+        }
+        let b = data[i]
+        if b == '>' {
+            if high is .Some(h) {
+                out.push_byte(h << 4)
+            }
+            break
+        }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0c' || b == 0 {
+            continue(i + 1, high)
+        }
+        let nibble = hex_val(b)
+        match nibble {
+            .None => fail .Malformed { msg: "invalid hex digit in ASCIIHexDecode" }
+            .Some(n) => match high {
+                .None => continue(i + 1, .Some(n))
+                .Some(h) => {
+                    out.push_byte((h << 4) | n)
+                    continue(i + 1, .None)
+                }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+/// Decodes `/ASCII85Decode` data (stops at `~>`).
+pub fn decode_ascii85(data: [u8]) -> Vec<u8> fails { InflateError } {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let group: Vec<u8> = Vec.with_capacity(5)
+    let i: u64 = 0
+    while i < data.len() {
+        let b = data[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\x0c' || b == 0 {
+            i += 1
+        } else if b == '~' {
+            break
+        } else if b == 'z' {
+            if group.len() != 0 {
+                fail .Malformed { msg: "unexpected 'z' inside ASCII85 group" }
+            }
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(0)
+            out.push_byte(0)
+            i += 1
+        } else if b >= '!' && b <= 'u' {
+            group.push(b - '!')
+            if group.len() == 5 {
+                let acc: u64 = 0
+                for k in 0..5 {
+                    acc = acc * 85 + group[k].to_u64()
+                }
+                if acc > 0xFFFF_FFFF {
+                    fail .Malformed { msg: "ASCII85 group overflow" }
+                }
+                let v: u32 = acc.to_u32()
+                out.push_u32_be(v)
+                group.clear()
+            }
+            i += 1
+        } else {
+            fail .Malformed { msg: "invalid byte in ASCII85Decode" }
+        }
+    }
+    if group.len() > 0 {
+        let count = group.len()
+        if count == 1 {
+            fail .Malformed { msg: "truncated ASCII85 final group" }
+        }
+        for _ in count..5 {
+            group.push(84)
+        }
+        let acc: u64 = 0
+        for k in 0..5 {
+            acc = acc * 85 + group[k].to_u64()
+        }
+        let v: u32 = acc.to_u32()
+        let keep = count - 1
+        if keep >= 1 { out.push_byte((v >> 24).to_u8()) }
+        if keep >= 2 { out.push_byte((v >> 16).to_u8()) }
+        if keep >= 3 { out.push_byte((v >> 8).to_u8()) }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "inflate_flate roundtrips zlib stream" {
+    let sample = "BT /F1 12 Tf 72 720 Td (Hello Blood PDF!) Tj ET"
+    let compressed = std.compress.deflate.deflate_zlib(sample)
+    let decompressed = inflate_flate(compressed, DEFAULT_MAX_OUT)?
+    assert std.text.from_utf8_slice(decompressed)? == sample
+}
+
+test "inflate_flate decodes empty input" {
+    let empty: [u8; 0] = []
+    let out = inflate_flate(empty, DEFAULT_MAX_OUT)?
+    assert out.len() == 0
+}
+
+test "inflate_flate decodes raw deflate fallback" {
+    let sample = "Raw deflate PDF stream payload repeated repeated repeated"
+    let raw = std.compress.deflate.deflate(sample)
+    let out = inflate_flate(raw, DEFAULT_MAX_OUT)?
+    assert std.text.from_utf8_slice(out)? == sample
+}
+
+test "apply_predictor handles PNG Up filter" {
+    // 2 rows, 3 columns, filter=2 (Up)
+    // Row 0: [2, 10, 20, 30] -> [10, 20, 30]
+    // Row 1: [2,  1,  2,  3] -> [11, 22, 33]
+    let encoded: [u8; 8] = [2, 10, 20, 30, 2, 1, 2, 3]
+    let decoded = apply_predictor(encoded, 12, 3, 1, 8)?
+    assert decoded.len() == 6
+    assert decoded[0] == 10 && decoded[1] == 20 && decoded[2] == 30
+    assert decoded[3] == 11 && decoded[4] == 22 && decoded[5] == 33
+}
+
+test "decode_ascii_hex decodes hex with whitespace" {
+    let res = decode_ascii_hex("48 65 6C 6C 6F>")?
+    assert std.text.from_utf8_slice(res)? == "Hello"
+}
+
+test "decode_ascii85 decodes sample string" {
+    let res = decode_ascii85("87cURD]j7BEbo80~>")?
+    assert std.text.from_utf8_slice(res)? == "Hello world!"
+}

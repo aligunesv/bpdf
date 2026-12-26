@@ -1,0 +1,172 @@
+namespace bpdf
+
+priv struct CliArgs {
+    input_path: str = ""
+    output_path: Option<str> = .None
+    page_range: Option<str> = .None
+    json: bool = false
+    show_help: bool = false
+    show_version: bool = false
+}
+
+priv fn help_text() -> str {
+    """
+    bpdf — Zero-dependency PDF to Markdown converter (written in Blood)
+
+    USAGE:
+        bpdf <input.pdf> [OPTIONS]
+
+    OPTIONS:
+        -o, --output <FILE>     Write output to FILE instead of stdout
+        -p, --pages <RANGE>     Convert only the given page range (e.g. 1-5, 3, 2-)
+            --json              Emit structured JSON output (pages, headings, blocks)
+        -h, --help              Show this help message
+        -V, --version           Show version information
+
+    EXAMPLES:
+        bpdf document.pdf
+        bpdf document.pdf -o document.md
+        bpdf report.pdf --pages 1-5 --json
+    """
+}
+
+priv fn parse_cli_args(args: [str]) -> Result<CliArgs, str> {
+    let cfg = CliArgs {}
+    let i: u64 = 0
+    let stop_flags = false
+    while i < args.len() {
+        let arg = args[i]
+        if !stop_flags && arg == "--" {
+            stop_flags = true
+            i += 1
+            continue
+        }
+        if !stop_flags && (arg == "-h" || arg == "--help") {
+            cfg.show_help = true
+            return .Ok(cfg)
+        }
+        if !stop_flags && (arg == "-V" || arg == "--version") {
+            cfg.show_version = true
+            return .Ok(cfg)
+        }
+        if !stop_flags && arg == "--json" {
+            cfg.json = true
+            i += 1
+            continue
+        }
+        if !stop_flags && (arg == "-o" || arg == "--output") {
+            if i + 1 >= args.len() {
+                return .Err("missing value for '$arg'")
+            }
+            cfg.output_path = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if !stop_flags && arg.starts_with("--output=") {
+            cfg.output_path = .Some(arg[9..].clone())
+            i += 1
+            continue
+        }
+        if !stop_flags && (arg == "-p" || arg == "--pages") {
+            if i + 1 >= args.len() {
+                return .Err("missing value for '$arg'")
+            }
+            cfg.page_range = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if !stop_flags && arg.starts_with("--pages=") {
+            cfg.page_range = .Some(arg[8..].clone())
+            i += 1
+            continue
+        }
+        if !stop_flags && arg.starts_with("-") && arg != "-" {
+            return .Err("unknown option '$arg' (run 'bpdf --help' for usage)")
+        }
+        if cfg.input_path.len() > 0 {
+            return .Err("unexpected extra argument '$arg' (only one input PDF is accepted)")
+        }
+        cfg.input_path = arg.clone()
+        i += 1
+    }
+    .Ok(cfg)
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let raw_args = std.os.args()
+    let cfg = match parse_cli_args(raw_args) {
+        .Ok(c) => c
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bpdf: $msg")
+            return 2
+        }
+    }
+    if cfg.show_help {
+        let w = try std.sys.Stdio.write_out("${help_text()}\n")
+        if w is .Err(_) { return 1 }
+        return 0
+    }
+    if cfg.show_version {
+        let w = try std.sys.Stdio.write_out("bpdf $VERSION\n")
+        if w is .Err(_) { return 1 }
+        return 0
+    }
+    if cfg.input_path.len() == 0 {
+        std.sys.Stdio.eprintln("bpdf: missing input PDF path (run 'bpdf --help' for usage)")
+        return 2
+    }
+    let opts = ConvertOptions {}
+    if cfg.page_range is .Some(spec) {
+        match parse_page_range(spec) {
+            .Ok((s, e)) => {
+                opts.page_start = s
+                opts.page_end = e
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln(err.message())
+                return 2
+            }
+        }
+    }
+    let data = match (try std.sys.Fs.read(cfg.input_path)) {
+        .Ok(b) => b
+        .Err(io_err) => {
+            std.sys.Stdio.eprintln("bpdf: failed to read '${cfg.input_path}': $io_err")
+            return 1
+        }
+    }
+    let output_res = if cfg.json {
+        pdf_to_json(data, opts)
+    } else if opts.page_start == 0 && opts.page_end == 0 {
+        pdf_to_markdown(data)
+    } else {
+        pdf_to_markdown_with_options(data, opts)
+    }
+    let output = match output_res {
+        .Ok(s) => s
+        .Err(err) => {
+            std.sys.Stdio.eprintln(err.message())
+            return 1
+        }
+    }
+    match cfg.output_path {
+        .Some(out_path) => {
+            let bytes = std.bytes.of_str(output)
+            let wres = try std.sys.Fs.write(out_path, bytes)
+            match wres {
+                .Ok(_) => 0
+                .Err(io_err) => {
+                    std.sys.Stdio.eprintln("bpdf: failed to write '$out_path': $io_err")
+                    1
+                }
+            }
+        }
+        .None => {
+            let wres = try std.sys.Stdio.write_out(output)
+            match wres {
+                .Ok(_) => 0
+                .Err(_) => 1
+            }
+        }
+    }
+}

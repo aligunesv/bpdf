@@ -1,0 +1,5 @@
+Package {
+    name: "bpdf"
+    version: "0.1.0"
+    entry: "bpdf.main"
+}

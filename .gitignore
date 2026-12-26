@@ -1,0 +1,14 @@
+# Compiled binary
+/bpdf
+*.o
+*.ll
+
+# Blood cache / store
+.blood/
+
+# OS files
+.DS_Store
+
+# Output / scratch files
+*.md.out
+*.pdf

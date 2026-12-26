@@ -1,0 +1,181 @@
+namespace bpdf
+
+/// Library version string.
+pub const VERSION: str = "0.1.0"
+
+/// Error type returned by `bpdf` library functions.
+@derive(Eq, Show)
+pub enum PdfError {
+    InvalidHeader
+    InvalidFormat { msg: str }
+    Encrypted
+    UnsupportedFilter { filter: str }
+    InflateFailed { msg: str }
+    NoTextLayer { scanned: bool }
+    EmptyDocument
+    PageRangeInvalid { spec: str }
+}
+
+/// Returns a clear, human-readable message describing `e`.
+pub fn PdfError.message(e: PdfError) -> str {
+    match e {
+        .InvalidHeader => "Error: Input is not a valid PDF file (missing %PDF- header)."
+        .InvalidFormat { msg } => "Error: Malformed PDF structure — $msg."
+        .Encrypted => "Error: This PDF is encrypted/password-protected and cannot be converted without decryption."
+        .UnsupportedFilter { filter } => "Error: Unsupported PDF stream filter '/$filter'."
+        .InflateFailed { msg } => "Error: Failed to decompress FlateDecode stream — $msg."
+        .NoTextLayer { scanned } => if scanned {
+            "Error: This PDF appears to contain scanned images only (no extractable text layer). OCR is required."
+        } else {
+            "Error: No extractable text content found in the selected PDF pages."
+        }
+        .EmptyDocument => "Error: The PDF document contains no pages."
+        .PageRangeInvalid { spec } => "Error: Invalid page range '$spec'. Expected format like '1-5' or '3'."
+    }
+}
+
+priv fn map_parse_error(move e: bpdf.parser.ParseError) -> PdfError {
+    match e {
+        .InvalidHeader => .InvalidHeader
+        .InvalidFormat { msg } => .InvalidFormat { msg: msg.clone() }
+        .Encrypted => .Encrypted
+        .UnsupportedFilter { filter } => .UnsupportedFilter { filter: filter.clone() }
+        .InflateFailed { msg } => .InflateFailed { msg: msg.clone() }
+    }
+}
+
+/// Options controlling PDF conversion and page selection.
+@derive(Copy, Eq, Show)
+pub struct ConvertOptions {
+    pub page_start: u64 = 0 // 0 means from first page
+    pub page_end: u64 = 0   // 0 means through last page
+}
+
+/// Parses a 1-based page range specification such as `"1-5"`, `"3"`, `"2-"`, or `"-4"`.
+pub fn parse_page_range(spec: str) -> Result<(u64, u64), PdfError> {
+    let trimmed = spec.trim()
+    if trimmed.len() == 0 {
+        return .Err(.PageRangeInvalid { spec: spec.clone() })
+    }
+    let dash_res = try trimmed.find("-")
+    match dash_res {
+        .Err(_) => {
+            let n_opt: Option<u64> = try std.num.parse_u64(trimmed)
+            match n_opt {
+                .Some(n) if n >= 1 => .Ok((n, n))
+                _ => .Err(.PageRangeInvalid { spec: spec.clone() })
+            }
+        }
+        .Ok(dash_at) => {
+            let left = trimmed[..dash_at].trim()
+            let right = trimmed[(dash_at + 1)..].trim()
+            let start: u64 = if left.len() == 0 {
+                0
+            } else {
+                let lo: Option<u64> = try std.num.parse_u64(left)
+                match lo {
+                    .Some(n) if n >= 1 => n
+                    _ => return .Err(.PageRangeInvalid { spec: spec.clone() })
+                }
+            }
+            let end: u64 = if right.len() == 0 {
+                0
+            } else {
+                let hi: Option<u64> = try std.num.parse_u64(right)
+                match hi {
+                    .Some(n) if n >= 1 => n
+                    _ => return .Err(.PageRangeInvalid { spec: spec.clone() })
+                }
+            }
+            if start > 0 && end > 0 && start > end {
+                return .Err(.PageRangeInvalid { spec: spec.clone() })
+            }
+            if start == 0 && end == 0 {
+                return .Err(.PageRangeInvalid { spec: spec.clone() })
+            }
+            .Ok((start, end))
+        }
+    }
+}
+
+/// Parses `bytes` and builds the structured intermediate `Document`.
+pub fn extract_document(bytes: [u8], opts: ConvertOptions) -> Result<bpdf.markdown.Document, PdfError> {
+    let doc_res = try bpdf.parser.parse_document(bytes)
+    let doc = match doc_res {
+        .Ok(d) => d
+        .Err(e) => return .Err(map_parse_error(move e))
+    }
+    let pages_res = try bpdf.parser.collect_pages(bytes, mut doc)
+    let pages = match pages_res {
+        .Ok(ps) => ps
+        .Err(e) => return .Err(map_parse_error(move e))
+    }
+    if pages.len() == 0 {
+        return .Err(.EmptyDocument)
+    }
+    let total_pages = pages.len()
+    let p_start: u64 = if opts.page_start == 0 { 1 } else { opts.page_start }
+    let p_end: u64 = if opts.page_end == 0 { total_pages } else { opts.page_end }
+    if p_start > total_pages {
+        return .Err(.PageRangeInvalid { spec: "$p_start-$p_end" })
+    }
+    let title_opt: Option<str> = match bpdf.parser.read_info_raw(bytes, "Title", mut doc) {
+        .Some(raw) => {
+            let t = bpdf.text.decode_pdf_text_string(raw).trim()
+            if t.len() > 0 { .Some(t) } else { .None }
+        }
+        .None => .None
+    }
+    let extracted_pages: Vec<bpdf.text.PageSpans> = []
+    let total_chars: u64 = 0
+    let any_images = false
+    for p in pages {
+        if p.page_num < p_start || p.page_num > p_end { continue }
+        let content_res = try bpdf.parser.read_page_contents(bytes, p, mut doc)
+        let content_bytes = match content_res {
+            .Ok(b) => b
+            .Err(e) => return .Err(map_parse_error(move e))
+        }
+        let page_spans = bpdf.text.extract_page_spans(bytes, p, content_bytes, mut doc)
+        let page_has_text = false
+        for sp in page_spans.spans {
+            if sp.text.trim().len() > 0 {
+                total_chars += sp.text.trim().len()
+                page_has_text = true
+            }
+        }
+        if !page_has_text && !any_images {
+            if bpdf.parser.page_has_images(bytes, p, mut doc) {
+                any_images = true
+            }
+        }
+        extracted_pages.push(move page_spans)
+    }
+    if total_chars == 0 {
+        return .Err(.NoTextLayer { scanned: any_images })
+    }
+    .Ok(bpdf.markdown.build_document(extracted_pages, title_opt, total_pages))
+}
+
+/// Converts raw PDF bytes into structured Markdown.
+pub fn pdf_to_markdown(bytes: [u8]) -> Result<str, PdfError> {
+    pdf_to_markdown_with_options(bytes, ConvertOptions {})
+}
+
+/// Converts raw PDF bytes into structured Markdown with page range options.
+pub fn pdf_to_markdown_with_options(bytes: [u8], opts: ConvertOptions) -> Result<str, PdfError> {
+    let doc_res = extract_document(bytes, opts)
+    match doc_res {
+        .Ok(doc) => .Ok(bpdf.markdown.render_markdown(doc))
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Converts raw PDF bytes into structured JSON (for AI agents and pipelines).
+pub fn pdf_to_json(bytes: [u8], opts: ConvertOptions) -> Result<str, PdfError> {
+    let doc_res = extract_document(bytes, opts)
+    match doc_res {
+        .Ok(doc) => .Ok(bpdf.markdown.render_json(doc))
+        .Err(e) => .Err(e)
+    }
+}
