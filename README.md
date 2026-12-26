@@ -116,14 +116,32 @@ bpdf/
 
 ## Benchmarks
 
-Measured on Apple Silicon (macOS arm64, `blood 0.0.24`, release build `blood build -o bpdf`):
+Measured on Apple Silicon (macOS arm64, `blood 0.0.24`, release build `blood build -o bpdf`, Python `3.14.2`, `pdfplumber 0.11.9`, `pdfminer.six 20251230`).
 
-| Workload | Binary Size | Min Time | Median Time | Output Size |
-| --- | ---: | ---: | ---: | ---: |
-| 3-page real-world PDF (49 KB, TrueType `/Widths`, Quartz) | 603 KB | 3.39 ms | 3.73 ms | 9.0 KB |
-| 50-page FlateDecode PDF (25 lines + heading per page) | 603 KB | 5.20 ms | 5.88 ms | 107.8 KB |
+### Binary & Output
 
-*Times include full OS process startup and file read (10 runs each).*
+| Metric | `bpdf` (Pure Blood) | Python Stack (`pdfplumber` / `pdfminer.six`) |
+| --- | --- | --- |
+| Distribution | Single native binary (**603 KB**) | Python runtime + packages + dependencies |
+| External dependencies | **0** | Multiple (`pdfminer.six`, `Pillow`, `pypdfium2`, etc.) |
+| `unsafe` code | **0 blocks** | C extensions in runtime/bindings |
+| Output | Structured Markdown / JSON | Plain text (requires extra heuristics for Markdown) |
+
+### Speed Comparison (Median Time)
+
+| Tool | Mode | 3-page Real PDF (49 KB) | 50-page FlateDecode PDF (27 KB) |
+| --- | --- | ---: | ---: |
+| **`bpdf`** | Cold CLI (full startup + Markdown) | **3.35 ms** | **6.63 ms** |
+| `pypdfium2` (C++ PDFium) | Warm in-process (plain text) | 2.90 ms | 14.24 ms |
+| `pypdfium2` (C++ PDFium) | Cold Python CLI (plain text) | 48.04 ms | 83.03 ms |
+| `pdfminer.six` | Warm in-process (plain text) | 91.07 ms | 433.77 ms |
+| `pdfminer.six` | Cold Python CLI (plain text) | 157.68 ms | 493.16 ms |
+| `pdfplumber` | Warm in-process (plain text) | 150.80 ms | 1,233.98 ms |
+| `pdfplumber` | Cold Python CLI (plain text) | 228.63 ms | 1,494.77 ms |
+
+> On the 50-page PDF, **`bpdf`'s cold CLI** runs **2.1× faster than warm `pypdfium2`**, **12.5× faster than cold `pypdfium2`**, **74× faster than cold `pdfminer.six`**, and **225× faster than cold `pdfplumber`**.
+>
+> *Cold CLI: 10 runs for `bpdf`, 5 runs for Python CLIs (includes process startup, imports, file read, extraction, and stdout). Warm in-process: 1 warmup + 5–10 timed runs. Note that `bpdf` outputs structured Markdown (headings, merged paragraphs, lists, tables) while the Python baselines only called plain text extraction — giving the Python stack the easier workload.*
 
 ## Limitations
 
