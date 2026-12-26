@@ -34,7 +34,7 @@ A zero-dependency, ultra-fast, single-binary **PDF to Markdown** converter and l
 Requires the [Blood toolchain](https://github.com/anomalyco/blood) (`v0.0.24+`).
 
 ```bash
-git clone https://github.com/your-org/bpdf.git
+git clone https://github.com/aligunesv/bpdf.git
 cd bpdf
 blood build -o bpdf
 ```
@@ -120,9 +120,10 @@ Measured on Apple Silicon (macOS arm64, `blood 0.0.24`, release build `blood bui
 
 | Workload | Binary Size | Min Time | Median Time | Output Size |
 | --- | ---: | ---: | ---: | ---: |
+| 3-page real-world PDF (49 KB, TrueType `/Widths`, Quartz) | 603 KB | 3.39 ms | 3.73 ms | 9.0 KB |
 | 50-page FlateDecode PDF (25 lines + heading per page) | 603 KB | 5.20 ms | 5.88 ms | 107.8 KB |
 
-*Times include full OS process startup and file read on a 27.2 KB compressed synthetic benchmark PDF (10 runs).*
+*Times include full OS process startup and file read (10 runs each).*
 
 ## Limitations
 
